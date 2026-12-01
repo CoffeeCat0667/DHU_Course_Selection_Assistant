@@ -12,10 +12,25 @@
 from __future__ import annotations
 
 import json
+import platform
+import sys
+import uuid
 
 import requests
 
 TIMEOUT = 20
+
+# 部分 OpenAI 兼容网关（如 OpenCode）要求带会话头，否则返回 400 MissingSessionID；
+# 同时带上与 DSH 一致的客户端标识，避免个别站点拦截默认的 python-requests UA。
+_SESSION_ID = uuid.uuid4().hex
+_ARCH = {"AMD64": "x64", "x86_64": "x64", "ARM64": "arm64",
+         "aarch64": "arm64", "x86": "ia32", "i386": "ia32"}
+
+
+def _user_agent() -> str:
+    arch = _ARCH.get(platform.machine(), platform.machine().lower())
+    release = platform.version() or platform.release()
+    return f"pi ({sys.platform} {release}; {arch})"
 
 
 class LLMError(Exception):
@@ -45,6 +60,8 @@ def _headers(api_key: str) -> dict:
     return {
         "Authorization": "Bearer " + (api_key or "").strip(),
         "Accept": "application/json",
+        "User-Agent": _user_agent(),
+        "x-opencode-session": _SESSION_ID,
     }
 
 

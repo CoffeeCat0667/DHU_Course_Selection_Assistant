@@ -275,6 +275,59 @@ def parse_course_classes(data) -> list:
     return classes
 
 
+def parse_course_detail(data: dict) -> dict:
+    """解析 initACC 的返回：课程名 / 学分 / 本学期全部教学班与时间。
+
+    返回 {code, name, credit, sections:[{class_no, seq, teacher, campus,
+           capacity, enrolled, full, slots:[{weeks,time,room,periods}]}]}
+    class_no 即 cttId（提交选课用）。
+    """
+    data = data if isinstance(data, dict) else {}
+    current = data.get("curCourse") or {}
+    sections: list = []
+    for item in data.get("aaData") or []:
+        if not isinstance(item, dict):
+            continue
+        slots: list = []
+        for n in (1, 2, 3, 4):
+            weeks = item.get("useWeek" + str(n)) or ""
+            time_text = item.get("classTime" + str(n)) or ""
+            room = item.get("roomcode" + str(n)) or ""
+            if not (weeks or time_text or room):
+                continue
+            slots.append({
+                "weeks": format_weeks(weeks),
+                "time": str(time_text),
+                "room": str(room),
+                "periods": parse_class_time(time_text),
+            })
+        capacity = _to_int(item.get("maxCnt"))
+        enrolled = _to_int(item.get("enrollCnt"))
+        sections.append({
+            "class_no": str(item.get("cttId") or ""),
+            "seq": item.get("classNo", ""),
+            "teacher": str(item.get("techName") or ""),
+            "campus": str(item.get("priorMajors") or ""),
+            "capacity": capacity,
+            "enrolled": enrolled,
+            "full": capacity > 0 and enrolled >= capacity,
+            "slots": slots,
+        })
+    return {
+        "code": str(current.get("kcbh") or ""),
+        "name": str(current.get("kcmc") or ""),
+        "credit": _to_credit(current.get("xf")),
+        "sections": sections,
+    }
+
+
+def _to_int(value) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
 def parse_pending_courses(ts_data: dict) -> dict:
     """培养方案中「应读未读」的课程，按课程类别分组。
 

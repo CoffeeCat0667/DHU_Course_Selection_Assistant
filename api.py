@@ -35,12 +35,32 @@ def _make_ssl_session() -> requests.Session:
     return s
 
 
+def acc_payload(course_code: str) -> str:
+    """initACC 的 DataTables 表单串（查某门课本学期所有教学班）。"""
+    return (
+        "sEcho=1&iColumns=10&sColumns=&iDisplayStart=0&iDisplayLength=-1"
+        "&mDataProp_0=cttId&mDataProp_1=classNo&mDataProp_2=maxCnt&mDataProp_3=applyCnt"
+        "&mDataProp_4=enrollCnt&mDataProp_5=priorMajors&mDataProp_6=techName"
+        "&mDataProp_7=cttId&mDataProp_8=cttId&mDataProp_9=cttId"
+        "&iSortCol_0=0&sSortDir_0=asc&iSortingCols=1"
+        "&bSortable_0=false&bSortable_1=false&bSortable_2=false&bSortable_3=false"
+        "&bSortable_4=false&bSortable_5=false&bSortable_6=false&bSortable_7=false"
+        f"&bSortable_8=false&bSortable_9=false&courseCode={course_code}"
+    )
+
+
 def query(data: str, headers: dict) -> list[dict]:
     url = 'https://jwgl.dhu.edu.cn/dhu/selectcourse/initACC'
     resp = _make_ssl_session().post(url, headers=headers, data=data, proxies=PROXIES, verify=False)
     _log(url, resp.text)
     return [{"cttId": str(item["cttId"]), "excessCnt": item["maxCnt"] - item["enrollCnt"]}
             for item in resp.json()["aaData"]]
+
+
+def fetch_course_detail(course_code: str, headers: dict) -> dict:
+    """按课程代码现场抓取本学期开课明细（课程名 / 学分 / 全部教学班与时间）。"""
+    url = 'https://jwgl.dhu.edu.cn/dhu/selectcourse/initACC'
+    return _post(url, headers, acc_payload(course_code))
 
 
 def public_query(data: str, headers: dict) -> str:

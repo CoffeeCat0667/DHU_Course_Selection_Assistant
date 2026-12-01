@@ -5,7 +5,7 @@
 [![Issues](https://img.shields.io/github/issues/CoffeeCat0667/DHU_Course_Selection_Assistant?style=flat-square&label=Issues)](https://github.com/CoffeeCat0667/DHU_Course_Selection_Assistant/issues)
 [![Repo Size](https://img.shields.io/github/repo-size/CoffeeCat0667/DHU_Course_Selection_Assistant?style=flat-square&label=Size)](https://github.com/CoffeeCat0667/DHU_Course_Selection_Assistant)
 
-[![Version](https://img.shields.io/badge/Version-3.1-blue?style=flat-square)](https://github.com/CoffeeCat0667/DHU_Course_Selection_Assistant)
+[![Version](https://img.shields.io/badge/Version-3.2-blue?style=flat-square)](https://github.com/CoffeeCat0667/DHU_Course_Selection_Assistant)
 [![Python](https://img.shields.io/badge/Python-3.14-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?style=flat-square&logo=windows&logoColor=white)](https://www.microsoft.com/windows)
 [![PySide6](https://img.shields.io/badge/GUI-PySide6%206-41CD52?style=flat-square&logo=qt&logoColor=white)](https://doc.qt.io/qtforpython/)
@@ -13,7 +13,7 @@
 
 东华大学（DHU）选课系统的 Windows 桌面辅助工具。
 
-当前版本 **Ver3.1** —— 单进程 PySide6 桌面应用，不需要 Web 面板，也不需要 Tkinter 配置器。
+当前版本 **Ver3.2** —— 单进程 PySide6 桌面应用，不需要 Web 面板，也不需要 Tkinter 配置器。
 
 ---
 
@@ -34,6 +34,23 @@
 - **查看应读未读课程**：按课程类别分组（必修 / 选修），每个类别显示**要求学分 / 已修学分**；本学期已选的课程**黄色高亮**并标注「已选」
   - **双击任意课程**可查看该课程**本学期的开课情况**：所有教学班、任课教师、已录 ÷ 名额、上课周次、上课时间、上课地点
   - 该课程本学期不开课时显示 **「无 —— 本学期不开课」**
+
+### 选课 Agent
+
+用自然语言描述选课要求，Agent 自动挑选教学班并排出一张不冲突的课程表。
+
+1. 先在「配置」页填好 LLM 的 baseURL / API Key / 模型（OpenAI 兼容接口）
+2. 点「开始运行」完成登录，再到「选课」页的「选课 Agent」输入要求，点「开始分析」
+   - 例：`选高数、大物，别排周一，学分别超 20`
+   - 也可以说 `至少凑 6 学分`、`随便选一门`、`再选两门`，Agent 会按必修缺口自己挑
+   - 不在应读未读里的课程，直接写 **6 位课程代码**（任意本学期开课课程都能现场抓取）
+   - 需求太模糊（没说课程、也没给学分上限）时，Agent 会先**主动提问**，在预览窗口里回答后点「重新排课」继续
+   - 按学分补足时，若某门课本学期不开课/抓取失败，会自动换下一门补位（最多两轮）
+3. 弹出「选课方案预览」：13 × 7 课表（灰色为已选课程）、教学班清单、已满课程标红
+4. 不满意可在预览窗口里写修正意见点「重新排课」，支持多轮修正
+5. 点「确认方案」：逐门提交选课；**已满的课程自动写入「抢课」页的 FQTS 任务**并切到 FQTS 模式、自动保存配置
+
+> 排课只按 `(星期, 节次)` 判断冲突（忽略周次差异，偏保守）；避让规则按硬约束执行，排不下会如实列出原因。
 
 ### 抢课页
 
@@ -127,6 +144,7 @@ python main.py
 
 ```
 main.py         唯一入口：Qt 界面（配置页 / 选课页 / 抢课页）+ 工作线程
+agent.py        选课 Agent：需求解析、课程解析、必修补足、回溯排课
 state.py        线程安全的运行状态快照，供界面轮询
 auth.py         Selenium 完成 CAS 登录，导出 Cookie
 api.py          选课系统的 HTTP 调用
@@ -139,6 +157,12 @@ config.json     本地配置文件
 ---
 
 ## 更新日志
+
+### Ver3.2
+
+- 新增**选课 Agent**：自然语言选课要求 → 自动排课 → 方案预览 → 多轮修正 → 一键选课
+- 课程范围不再限于应读未读：任意本学期开课课程按 **6 位课程代码**现场抓取（`initACC`）
+- 已满课程在预览中标红，确认后自动写入「抢课」页的 FQTS 任务并切换模式、保存配置
 
 ### Ver3.1
 
