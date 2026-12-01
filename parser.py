@@ -142,6 +142,64 @@ def format_weeks(text: str) -> str:
     return value
 
 
+CAMPUS_SONGJIANG = "松江"
+CAMPUS_YANAN = "延安路"
+
+_SONGJIANG_BUILDING = re.compile(r"^\d+号学院楼")
+_YANAN_ROOM = re.compile(r"^[0-9一二三四五六七八九十]+教")
+
+
+def room_campus(room: str) -> str:
+    """按教室名判断校区（松江 / 延安路）；认不出时返回空串。"""
+    name = str(room or "").strip()
+    if not name:
+        return ""
+    if ("松江" in name or name.startswith("松") or "图文" in name
+            or _SONGJIANG_BUILDING.match(name)):
+        return CAMPUS_SONGJIANG
+    if "延安" in name or name.startswith("中主") or _YANAN_ROOM.match(name):
+        return CAMPUS_YANAN
+    return ""
+
+
+def course_campuses(course: dict) -> set:
+    """一门课涉及的校区（按上课教室判断）。"""
+    camps: set = set()
+    for slot in (course or {}).get("slots") or []:
+        camp = room_campus(slot.get("room"))
+        if camp:
+            camps.add(camp)
+    return camps
+
+
+def class_is_full(item: dict) -> bool:
+    """教学班是否已满（已录 >= 名额）；解析不出数字时视为未满。"""
+    try:
+        capacity = int(str(item.get("capacity") or "").strip())
+        enrolled = int(str(item.get("enrolled") or "").strip())
+    except (TypeError, ValueError):
+        return False
+    return capacity > 0 and enrolled >= capacity
+
+
+def classes_campuses(classes: list) -> set:
+    """一组教学班涉及的校区（教室优先，其次用接口给的校区字段）。"""
+    camps: set = set()
+    for item in classes or []:
+        camps |= course_campuses(item)
+        label = str(item.get("campus") or "")
+        if "松江" in label:
+            camps.add(CAMPUS_SONGJIANG)
+        elif "延安" in label:
+            camps.add(CAMPUS_YANAN)
+    return camps
+
+
+def is_cross_campus(camps: set, home: str) -> bool:
+    """home 为空或教室无法判断时不算跨校区。"""
+    return bool(home and camps and home not in camps)
+
+
 def parse_selected_courses(data: dict, semester: str = "") -> dict:
     """把 initSelCourses 的返回整理成界面用的结构。
 

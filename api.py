@@ -4,6 +4,11 @@ from requests.adapters import HTTPAdapter
 from datetime import datetime
 
 PROXIES = None
+WEBPROXY_HOST = "webproxy.dhu.edu.cn"
+
+
+class NetworkDown(Exception):
+    """连不上选课系统：不可达、超时，或被跳转到 webproxy。"""
 
 
 def init_proxy(enabled: bool, host: str, port: int):
@@ -12,6 +17,26 @@ def init_proxy(enabled: bool, host: str, port: int):
         PROXIES = {'http': f'http://{host}:{port}', 'https': f'http://{host}:{port}'}
     else:
         PROXIES = None
+
+
+def _check_response(resp) -> None:
+    urls = [getattr(resp, "url", "")] + [
+        getattr(r, "url", "") for r in getattr(resp, "history", []) or []]
+    if any(WEBPROXY_HOST in (u or "") for u in urls):
+        raise NetworkDown("被跳转到 webproxy.dhu.edu.cn（可能未连校园网/VPN）")
+    if resp.status_code in (502, 503, 504):
+        raise NetworkDown(f"选课系统返回 HTTP {resp.status_code}")
+
+
+def _http_post(url: str, headers: dict | None = None, data=None, session=None):
+    """POST 并做连通性检查；网络异常统一转成 NetworkDown。"""
+    sender = (session or requests).post
+    try:
+        resp = sender(url, headers=headers, data=data, proxies=PROXIES, verify=False)
+    except requests.RequestException as exc:
+        raise NetworkDown(f"{type(exc).__name__}: {exc}") from exc
+    _check_response(resp)
+    return resp
 
 
 def _log(url: str, raw: str):
@@ -51,7 +76,7 @@ def acc_payload(course_code: str) -> str:
 
 def query(data: str, headers: dict) -> list[dict]:
     url = 'https://jwgl.dhu.edu.cn/dhu/selectcourse/initACC'
-    resp = _make_ssl_session().post(url, headers=headers, data=data, proxies=PROXIES, verify=False)
+    resp = _http_post(url, headers, data, session=_make_ssl_session())
     _log(url, resp.text)
     return [{"cttId": str(item["cttId"]), "excessCnt": item["maxCnt"] - item["enrollCnt"]}
             for item in resp.json()["aaData"]]
@@ -65,7 +90,7 @@ def fetch_course_detail(course_code: str, headers: dict) -> dict:
 
 def public_query(data: str, headers: dict) -> str:
     url = 'https://jwgl.dhu.edu.cn/dhu/PublicQuery/getCourseTimeTableInfo'
-    resp = _make_ssl_session().post(url, headers=headers, data=data, proxies=PROXIES, verify=False)
+    resp = _http_post(url, headers, data, session=_make_ssl_session())
     _log(url, resp.text)
     return resp.text
 
@@ -79,7 +104,7 @@ def delete(data: str, headers: dict) -> dict:
 
 
 def _post(url: str, headers: dict, data: str) -> dict:
-    resp = requests.post(url, headers=headers, data=data, proxies=PROXIES, verify=False)
+    resp = _http_post(url, headers, data)
     _log(url, resp.text)
     return resp.json()
 
@@ -87,7 +112,7 @@ def _post(url: str, headers: dict, data: str) -> dict:
 def _post_form(url: str, headers: dict, data: dict) -> dict:
     """POST 表单（字典）。必须丢弃硬编码的 Content-Length，交给 requests 重算。"""
     h = {k: v for k, v in headers.items() if k.lower() != "content-length"}
-    resp = requests.post(url, headers=h, data=data, proxies=PROXIES, verify=False)
+    resp = _http_post(url, h, data)
     _log(url, resp.text)
     return resp.json()
 

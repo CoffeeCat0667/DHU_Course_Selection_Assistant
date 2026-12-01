@@ -1,11 +1,12 @@
 """DHU 抢课助手 —— 单一入口 Qt 应用
 
-Ver3.2：
+Ver3.2.1：
   * 三标签：配置 / 选课 / 抢课
-  * 配置页：账号信息 + 代理设置 + LLM 配置
+  * 配置页：账号信息 + 代理设置 + LLM 配置 + 可选 Server酱通知
   * 选课页：已选课程、课程表、应读未读课程，以及「选课 Agent」
       （自然语言需求 → 自动排课 → 方案预览 → 多轮修正 → 一键选课）
   * 抢课页：循环设置 + 激活模式 + 任务列表 + 实时监控 + 抢课控制
+  * 抢课断网自动重试（递增退避，不退出）
   * 无 Flask / 无 SSE / 无 Tkinter / 无控制台模式
 
 运行：python main.py
@@ -54,6 +55,7 @@ from PySide6.QtWidgets import (
 import agent
 import api
 import llm
+import notify
 import parser as p
 import state
 from auth import login
@@ -94,11 +96,12 @@ TASK_COLUMNS = [
 
 COURSE_COLUMNS = [
     ("code", "课程代码", 100),
-    ("name", "课程名称", 240),
+    ("name", "课程名称", 220),
     ("credit", "学分", 70),
-    ("category", "课程类别", 120),
+    ("category", "课程类别", 110),
     ("class_no", "组班", 70),
-    ("teacher", "任课教师", 130),
+    ("teacher", "任课教师", 120),
+    ("campus", "校区", 90),
 ]
 
 # 节次 → 时间（松江校区和延安路校区）
@@ -306,6 +309,7 @@ class ConfigPage(QWidget):
         body.addWidget(self._build_proxy(), 2)
         root.addLayout(body)
         root.addWidget(self._build_llm())
+        root.addWidget(self._build_notify())
         root.addStretch(1)
 
     def _build_credentials(self) -> QGroupBox:
@@ -340,6 +344,13 @@ class ConfigPage(QWidget):
         form.addRow("学号", self.username_edit)
         form.addRow("密码", self.password_edit)
         form.addRow("学期", term_row)
+
+        self.campus_combo = QComboBox()
+        self.campus_combo.addItem("松江校区", p.CAMPUS_SONGJIANG)
+        self.campus_combo.addItem("延安路校区", p.CAMPUS_YANAN)
+        self.campus_combo.setMinimumHeight(32)
+        self.campus_combo.currentIndexChanged.connect(self._mark_dirty)
+        form.addRow("校区", self.campus_combo)
         return box
 
     def _build_proxy(self) -> QGroupBox:
@@ -412,6 +423,70 @@ class ConfigPage(QWidget):
         row.addWidget(self.llm_status)
         v.addLayout(row)
         return box
+
+    def _build_notify(self) -> QGroupBox:
+        box = QGroupBox("通知（Server酱，可选）")
+        form = QFormLayout(box)
+        form.setContentsMargins(14, 16, 14, 14)
+        form.setSpacing(10)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        self.notify_enabled = QCheckBox("抢课成功 / 连接失败 3 次时推送到微信")
+        self.notify_enabled.toggled.connect(self._mark_dirty)
+        self.notify_enabled.toggled.connect(self._sync_notify)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.notify_key = QLineEdit()
+        self.notify_key.setPlaceholderText("SendKey（sct.ftqq.com 获取；留空则不发通知）")
+        self.notify_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.notify_key.setMinimumHeight(32)
+        self.notify_key.textChanged.connect(self._mark_dirty)
+        self.notify_key.textChanged.connect(self._sync_notify)
+        row.addWidget(self.notify_key, 1)
+
+        self.notify_test_btn = QPushButton("发送测试")
+        self.notify_test_btn.setMinimumHeight(32)
+        self.notify_test_btn.setMinimumWidth(100)
+        self.notify_test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.notify_test_btn.clicked.connect(self._test_notify)
+        row.addWidget(self.notify_test_btn)
+
+        self.notify_status = _hint("")
+        form.addRow(self.notify_enabled)
+        form.addRow("SendKey", row)
+        form.addRow("", self.notify_status)
+        return box
+
+    def _sync_notify(self, *_args) -> None:
+        key = self.notify_key.text().strip()
+        self.notify_test_btn.setEnabled(bool(key))
+        if not key:
+            self.notify_status.setText("未配置 —— 不发送通知，抢课照常运行")
+            _set_color(self.notify_status, STATUS_COLORS["idle"])
+        elif not self.notify_enabled.isChecked():
+            self.notify_status.setText("已填写，但未启用")
+            _set_color(self.notify_status, STATUS_COLORS["idle"])
+        else:
+            self.notify_status.setText("已启用，保存配置后生效")
+            _set_color(self.notify_status, STATUS_COLORS["success"])
+
+    def _test_notify(self) -> None:
+        key = self.notify_key.text().strip()
+        if not key:
+            QMessageBox.information(self, "提示", "请先填写 SendKey。")
+            return
+        self.notify_status.setText("发送中…")
+        _set_color(self.notify_status, STATUS_COLORS["running"])
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            ok, message = notify.serverchan_push(
+                key, "DHU 抢课助手测试", "这是一条测试通知，收到说明配置正确。")
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.notify_status.setText(("测试成功：" if ok else "测试失败：") + message)
+        _set_color(self.notify_status,
+                   STATUS_COLORS["success" if ok else "error"])
 
     def _on_model_changed(self, _index: int) -> None:
         self._mark_dirty()
@@ -495,6 +570,9 @@ class ConfigPage(QWidget):
             self.username_edit.setText(data.get("username", ""))
             self.password_edit.setText(data.get("password", ""))
             self.term_combo.setCurrentText(TERM_BY_ID.get(data.get("term_id", 86), TERM_LABELS[0]))
+            campus = data.get("campus") or p.CAMPUS_SONGJIANG
+            index = self.campus_combo.findData(campus)
+            self.campus_combo.setCurrentIndex(index if index >= 0 else 0)
             proxy = data.get("proxy") or {}
             self.proxy_enabled.setChecked(proxy.get("enabled", True))
             self.proxy_host.setText(proxy.get("host", "localhost"))
@@ -511,10 +589,14 @@ class ConfigPage(QWidget):
             self.llm_model_combo.blockSignals(False)
             self.llm_model_combo.setEnabled(bool(model))
             self.llm_status.setText("已保存模型，可重新检测" if model else "未检测")
+            notify_cfg = data.get("notify") or {}
+            self.notify_enabled.setChecked(bool(notify_cfg.get("enabled")))
+            self.notify_key.setText(str(notify_cfg.get("sendkey", "")))
         finally:
             self._loading = False
         self._update_term_hint()
         self._sync_proxy_enabled(self.proxy_enabled.isChecked())
+        self._sync_notify()
         self._clear_dirty()
 
     def values(self) -> dict:
@@ -522,12 +604,17 @@ class ConfigPage(QWidget):
             "username": self.username_edit.text().strip(),
             "password": self.password_edit.text(),
             "term_id": TERMS.get(self.term_combo.currentText(), 86),
+            "campus": self.campus_value(),
             "proxy": {
                 "enabled": self.proxy_enabled.isChecked(),
                 "host": self.proxy_host.text().strip(),
                 "port": int(self.proxy_port.text().strip() or 8888),
             },
             "llm": self.llm_values(),
+            "notify": {
+                "enabled": self.notify_enabled.isChecked(),
+                "sendkey": self.notify_key.text().strip(),
+            },
         }
 
     def llm_values(self) -> dict:
@@ -536,6 +623,9 @@ class ConfigPage(QWidget):
             "api_key": self.llm_key_edit.text(),
             "model": self.llm_model_combo.currentText().strip(),
         }
+
+    def campus_value(self) -> str:
+        return self.campus_combo.currentData() or p.CAMPUS_SONGJIANG
 
 
 # =============================================================================
@@ -618,6 +708,7 @@ class GrabPage(QWidget):
     start_requested = Signal()
     stop_requested = Signal()
     continue_requested = Signal()
+    save_requested = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -664,15 +755,18 @@ class GrabPage(QWidget):
 
         bar = QHBoxLayout()
         bar.addStretch(1)
+        self.save_config_btn = QPushButton("保存配置")
         self.continue_btn = QPushButton("继续下一轮")
         self.start_btn = QPushButton("开始抢课")
         self.start_btn.setStyleSheet(PRIMARY_BUTTON_QSS)
         self.stop_btn = QPushButton("停止")
-        for btn, width in ((self.continue_btn, 120), (self.start_btn, 150), (self.stop_btn, 100)):
+        for btn, width in ((self.save_config_btn, 120), (self.continue_btn, 120),
+                           (self.start_btn, 150), (self.stop_btn, 100)):
             btn.setMinimumHeight(38)
             btn.setMinimumWidth(width)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             bar.addWidget(btn)
+        self.save_config_btn.clicked.connect(self.save_requested.emit)
         self.continue_btn.clicked.connect(self.continue_requested.emit)
         self.start_btn.clicked.connect(self.start_requested.emit)
         self.stop_btn.clicked.connect(self.stop_requested.emit)
@@ -933,6 +1027,7 @@ class CoursePage(QWidget):
         super().__init__()
         self._agent_state = None
         self._agent_running = False
+        self._campus = p.CAMPUS_SONGJIANG
         self._build()
         self.update_from_state(state.get_state())
         self.set_agent_config("", "", "")
@@ -1031,11 +1126,6 @@ class CoursePage(QWidget):
         self.agent_run_btn.clicked.connect(self._emit_agent_request)
         row.addWidget(self.agent_run_btn)
         v.addLayout(row)
-
-        self.agent_log = QListWidget()
-        self.agent_log.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
-        self.agent_log.setMaximumHeight(90)
-        v.addWidget(self.agent_log)
         return box
 
     def set_agent_config(self, base_url: str, api_key: str, model: str) -> None:
@@ -1067,17 +1157,9 @@ class CoursePage(QWidget):
     def _emit_agent_request(self) -> None:
         text = self.agent_input.text().strip()
         if not text:
-            self.agent_log_line("请先输入选课要求", "warn")
+            QMessageBox.information(self, "提示", "请先输入选课要求。")
             return
         self.agent_requested.emit(text)
-
-    def agent_log_line(self, text: str, level: str = "info") -> None:
-        item = QListWidgetItem(str(text))
-        item.setForeground(QColor(LOG_COLORS.get(level, "#202124")))
-        self.agent_log.addItem(item)
-        if self.agent_log.count() > 200:
-            self.agent_log.takeItem(0)
-        self.agent_log.scrollToBottom()
 
     def set_agent_running(self, running: bool, text: str = "") -> None:
         self._agent_running = running
@@ -1088,6 +1170,9 @@ class CoursePage(QWidget):
             self.agent_status.setText(text)
             _set_color(self.agent_status,
                        STATUS_COLORS["running"] if running else STATUS_COLORS["success"])
+
+    def set_campus(self, campus: str) -> None:
+        self._campus = campus or p.CAMPUS_SONGJIANG
 
     def update_from_state(self, snap: dict) -> None:
         pending = snap.get("pending") or {}
@@ -1119,18 +1204,30 @@ class CoursePage(QWidget):
 
         courses = rec.get("courses") or []
         self.table.setRowCount(len(courses))
+        cross_names = []
         for r, c in enumerate(courses):
-            cells = [c.get("code", ""), c.get("name", ""),
+            camps = p.course_campuses(c)
+            cross = p.is_cross_campus(camps, self._campus)
+            if cross:
+                cross_names.append(c.get("name", ""))
+            campus_text = "、".join(sorted(camps)) or "—"
+            cells = [c.get("code", ""), ("⚠ " if cross else "") + str(c.get("name", "")),
                      f"{float(c.get('credit', 0)):g}", c.get("category", ""),
-                     c.get("class_no", ""), c.get("teacher", "")]
+                     c.get("class_no", ""), c.get("teacher", ""),
+                     ("⚠ " if cross else "") + campus_text]
             for col, val in enumerate(cells):
                 item = QTableWidgetItem(str(val))
                 item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                if cross:
+                    item.setBackground(QColor("#fff4e5"))
+                    item.setToolTip("跨校区课程，谨慎选择")
                 self.table.setItem(r, col, item)
         conflicts = [c["name"] for c in courses if c.get("conflict")]
         note = f"共 {len(courses)} 门课程。"
         if conflicts:
             note += "　⚠ 时间冲突：" + "、".join(conflicts)
+        if cross_names:
+            note += "　⚠ 跨校区：" + "、".join(cross_names)
         self.status_label.setText(note)
         self.timetable_btn.setEnabled(bool(courses))
 
@@ -1139,8 +1236,11 @@ class CoursePage(QWidget):
 # =============================================================================
 # 课程表网格：13 节 × 7 天（当前课程表 / 方案预览共用）
 # =============================================================================
-def make_timetable_table(entries: list) -> QTableWidget:
-    """entries: [(course, color)]；course = {code, name, slots:[{weeks,room,periods}]}"""
+def make_timetable_table(entries: list, home: str = "") -> QTableWidget:
+    """entries: [(course, color)]；course = {code, name, slots:[{weeks,room,periods}]}
+
+    home 为当前校区；跨校区课程会在格子里标出对方校区。
+    """
     grid: dict = {}
     for course, color in entries:
         for slot in course.get("slots") or []:
@@ -1172,6 +1272,10 @@ def make_timetable_table(entries: list) -> QTableWidget:
         blocks = []
         for course, slot, _color in cells:
             lines = [course.get("name") or course.get("code", "")]
+            if p.is_cross_campus(p.course_campuses(course), home):
+                other = (p.CAMPUS_YANAN if home == p.CAMPUS_SONGJIANG
+                         else p.CAMPUS_SONGJIANG)
+                lines.append("⚠ " + other)
             tail = " ".join(x for x in (slot.get("weeks"), slot.get("room")) if x)
             if tail:
                 lines.append(tail)
@@ -1191,7 +1295,8 @@ def make_timetable_table(entries: list) -> QTableWidget:
 
 
 class TimetableDialog(QDialog):
-    def __init__(self, parent=None, selected: dict | None = None) -> None:
+    def __init__(self, parent=None, selected: dict | None = None,
+                 campus: str = "") -> None:
         super().__init__(parent)
         self.setWindowTitle("当前课程表")
         self.setModal(True)
@@ -1209,12 +1314,16 @@ class TimetableDialog(QDialog):
 
         entries = [(course, CELL_COLORS[i % len(CELL_COLORS)])
                    for i, course in enumerate(courses)]
-        root.addWidget(make_timetable_table(entries), 1)
+        root.addWidget(make_timetable_table(entries, campus), 1)
 
         no_time = [c["name"] for c in courses if not c.get("slots")]
         note = "实习/实践类课程没有固定上课时间，不显示在表中。"
         if no_time:
             note = "无固定上课时间：" + "、".join(no_time)
+        cross = [c.get("name", "") for c in courses
+                 if p.is_cross_campus(p.course_campuses(c), campus)]
+        if cross:
+            note += "　｜　⚠ 跨校区课程（谨慎选择）：" + "、".join(cross)
         root.addWidget(_hint(note))
 
         bar = QHBoxLayout()
@@ -1237,12 +1346,13 @@ class PlanDialog(QDialog):
     confirm_requested = Signal(dict)
 
     def __init__(self, parent=None, plan: dict | None = None,
-                 selected_courses=None) -> None:
+                 selected_courses=None, campus: str = "") -> None:
         super().__init__(parent)
         self.setWindowTitle("选课方案预览")
         self.setModal(True)
         self._plan = plan or {}
         self._selected = list(selected_courses or [])
+        self._campus = campus
         self._busy = False
         self._can_confirm = False
         self._revise_text = "重新排课"
@@ -1258,6 +1368,11 @@ class PlanDialog(QDialog):
         self.body = QVBoxLayout()
         self.body.setSpacing(8)
         root.addLayout(self.body, 1)
+
+        self.chat = QListWidget()
+        self.chat.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.chat.setMaximumHeight(110)
+        root.addWidget(self.chat)
 
         feedback_row = QHBoxLayout()
         feedback_row.setSpacing(8)
@@ -1294,6 +1409,30 @@ class PlanDialog(QDialog):
         self.resize(1080, 800)
         self.set_plan(self._plan)
 
+    # ---------------- 对话 ----------------
+    def add_message(self, role: str, text: str) -> None:
+        item = QListWidgetItem(("你：" if role == "user" else "Agent：") + str(text))
+        item.setForeground(QColor("#5f6368" if role == "user"
+                                  else STATUS_COLORS["success"]))
+        self.chat.addItem(item)
+        self.chat.scrollToBottom()
+
+    def begin(self, request: str) -> None:
+        """新一轮请求开始：清空方案区，只留进度提示。"""
+        self.add_message("user", request)
+        self.title.setText("选课 Agent")
+        self._clear_body()
+        label = QLabel("正在解析需求…")
+        label.setWordWrap(True)
+        self.body.addWidget(label)
+        self._can_confirm = False
+        self._busy = True
+        self._update_buttons()
+
+    def finish(self) -> None:
+        self._can_confirm = False
+        self._update_buttons()
+
     # ---------------- 渲染 ----------------
     def set_plan(self, plan: dict) -> None:
         self._plan = plan or {}
@@ -1321,6 +1460,16 @@ class PlanDialog(QDialog):
             + (f"　｜　{full_count} 门已满，确认后加入抢课" if full_count else ""))
         self._can_confirm = bool(courses)
 
+        explanation = (self._plan.get("explanation") or "").strip()
+        if explanation:
+            note = QLabel(explanation)
+            note.setWordWrap(True)
+            note.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            note.setStyleSheet(
+                "QLabel { background: #f7f8fa; border: 1px solid #e3e6ea;"
+                " border-radius: 6px; padding: 8px; color: #3c4043; }")
+            self.body.addWidget(note)
+
         entries = [(course, "#f1f3f5") for course in self._selected]
         entries += [
             ({"code": item["code"], "name": item.get("name") or item["code"],
@@ -1330,7 +1479,7 @@ class PlanDialog(QDialog):
         ]
 
         if entries:
-            self.body.addWidget(make_timetable_table(entries), 1)
+            self.body.addWidget(make_timetable_table(entries, self._campus), 1)
         if courses:
             self.body.addWidget(self._detail_table(courses))
 
@@ -1431,12 +1580,14 @@ class PendingCoursesDialog(QDialog):
     def __init__(self, parent=None, pending: dict | None = None,
                  selected_codes=None, fetcher=None, submitter=None,
                  offer_cache: dict | None = None,
-                 offer_lock=None) -> None:
+                 offer_lock=None, campus: str = "", grab_adder=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("应读未读课程")
         self.setModal(True)
         pending = pending or {}
         groups = pending.get("groups") or []
+        self._campus = campus
+        self._grab_adder = grab_adder
         self._selected_codes = {str(x) for x in (selected_codes or [])}
         self._fetcher = fetcher
         self._submitter = submitter
@@ -1523,9 +1674,14 @@ class PendingCoursesDialog(QDialog):
                     status_color = STATUS_COLORS["idle"] if can_check else None
                     row_bg = None
                 elif cached:
-                    status = ""
-                    status_color = None
-                    row_bg = None
+                    if p.is_cross_campus(p.classes_campuses(cached), self._campus):
+                        status = "⚠ 跨校区"
+                        status_color = STATUS_COLORS["running"]
+                        row_bg = "#fff4e5"
+                    else:
+                        status = ""
+                        status_color = None
+                        row_bg = None
                 else:
                     status = "本学期不开课"
                     status_color = None
@@ -1546,7 +1702,9 @@ class PendingCoursesDialog(QDialog):
                     if col == 4:
                         if status_color:
                             item.setForeground(QColor(status_color))
-                        item.setToolTip("双击查看本学期开课情况")
+                        item.setToolTip("双击查看本学期开课情况"
+                                        + ("；跨校区课程，谨慎选择"
+                                           if status == "⚠ 跨校区" else ""))
                     table.setItem(r, col, item)
                     items.append(item)
                 table.setRowHeight(r, 30)
@@ -1648,7 +1806,11 @@ class PendingCoursesDialog(QDialog):
             self._apply_offer_style(code, "查询失败", STATUS_COLORS["running"], None)
         elif classes:
             self._failed_codes.discard(code)
-            self._apply_offer_style(code, "", None, None)
+            if p.is_cross_campus(p.classes_campuses(classes), self._campus):
+                self._apply_offer_style(code, "⚠ 跨校区",
+                                        STATUS_COLORS["running"], "#fff4e5")
+            else:
+                self._apply_offer_style(code, "", None, None)
         else:
             self._failed_codes.discard(code)
             self._closed_codes.add(code)
@@ -1699,7 +1861,46 @@ class PendingCoursesDialog(QDialog):
                 QApplication.restoreOverrideCursor()
             self._on_offer_ready(code, "closed" if not classes else "offered", classes)
         CourseClassesDialog(self, course, classes, self._semester_label,
-                            self._submitter).exec()
+                            self._submitter, grab_adder=self._grab_adder).exec()
+
+
+class GrabModeDialog(QDialog):
+    """教学班已满：选择抢课方式，加入抢课任务。"""
+
+    def __init__(self, parent=None, course_name: str = "", class_no: str = "") -> None:
+        super().__init__(parent)
+        self.setWindowTitle("加入抢课")
+        self.setModal(True)
+        self.setMinimumWidth(460)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 16)
+        root.setSpacing(10)
+
+        root.addWidget(QLabel(f"{course_name}　教学班 {class_no} 已满，请选择抢课方式："))
+        self._group = QButtonGroup(self)
+        for i, (value, label, desc) in enumerate(MODES):
+            radio = QRadioButton(label)
+            radio.setToolTip(desc)
+            self._group.addButton(radio, i)
+            root.addWidget(radio)
+            if value == "FQTS":
+                radio.setChecked(True)
+        root.addWidget(_hint("加入后到「抢课」页开始抢课；调课模式还需补全退课班号与回滚ID。"))
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                                   | QDialogButtonBox.StandardButton.Cancel)
+        ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        ok_btn.setText("确认")
+        ok_btn.setDefault(True)
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+    def mode(self) -> str:
+        index = self._group.checkedId()
+        return MODE_VALUES[index] if 0 <= index < len(MODE_VALUES) else MODE_VALUES[1]
 
 
 class CourseClassesDialog(QDialog):
@@ -1707,12 +1908,13 @@ class CourseClassesDialog(QDialog):
 
     def __init__(self, parent=None, course: dict | None = None,
                  classes: list | None = None, semester: str = "",
-                 submitter=None) -> None:
+                 submitter=None, grab_adder=None) -> None:
         super().__init__(parent)
         course = course or {}
         classes = classes or []
         self._course = course
         self._submitter = submitter
+        self._grab_adder = grab_adder
         self._row_classes: dict = {}
         self.setWindowTitle("本学期开课情况")
         self.setModal(True)
@@ -1753,25 +1955,33 @@ class CourseClassesDialog(QDialog):
                     if not slots:
                         return "—"
                     return "\n".join(s.get(key, "") for s in slots)
+                full = p.class_is_full(c)
                 cells = [c.get("class_no", ""), c.get("seq", ""), c.get("campus", ""),
-                         c.get("teacher", ""), f"{c.get('enrolled', '')}/{c.get('capacity', '')}",
+                         c.get("teacher", ""),
+                         f"{c.get('enrolled', '')}/{c.get('capacity', '')}"
+                         + ("（已满）" if full else ""),
                          join("weeks"), join("time"), join("room")]
                 for col, val in enumerate(cells):
                     item = QTableWidgetItem(str(val))
                     item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                     if col in (1, 4):
                         item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    if full and col == 4:
+                        item.setBackground(QColor("#fde7e9"))
+                        item.setToolTip("已满：双击将改为加入抢课任务，不提交选课")
                     table.setItem(r, col, item)
                 table.setRowHeight(r, max(30, 22 * max(1, len(slots))))
                 self._row_classes[r] = c
 
-            for i, width in enumerate((95, 50, 90, 100, 85, 95, 130, 130)):
+            for i, width in enumerate((95, 50, 90, 100, 110, 95, 130, 130)):
                 table.setColumnWidth(i, width)
             table.horizontalHeader().setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
             table.itemDoubleClicked.connect(self._on_double_click)
-            table.setToolTip("双击教学班发送选课请求")
+            table.setToolTip("双击教学班发送选课请求；已满的教学班会改为加入抢课")
             root.addWidget(table, 1)
-            root.addWidget(_hint(f"共 {len(classes)} 个教学班。双击某个教学班即可发送选课请求。"))
+            root.addWidget(_hint(
+                f"共 {len(classes)} 个教学班。双击未满的教学班直接选课；"
+                "双击已满的教学班则不提交，改为选择抢课方式并加入抢课任务。"))
 
         bar = QHBoxLayout()
         bar.addStretch(1)
@@ -1785,9 +1995,39 @@ class CourseClassesDialog(QDialog):
 
         self.resize(1000, 640)
 
+    def _ask_grab(self, cls: dict) -> None:
+        """已满教学班：不提交选课，改为选择抢课方式并加入抢课任务。"""
+        if self._grab_adder is None:
+            QMessageBox.information(self, "提示", "当前无法加入抢课任务。")
+            return
+        class_no = str(cls.get("class_no", "")).strip()
+        if not class_no:
+            QMessageBox.warning(self, "无法加入", "该教学班缺少选课序号（cttId）。")
+            return
+        course = self._course
+        dialog = GrabModeDialog(self, str(course.get("name", "")), class_no)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        task = {
+            "mode": dialog.mode(),
+            "main_id": str(course.get("code", "")),
+            "target_ids": [class_no],
+            "del_class_no": "",
+            "del_raw_id": "",
+        }
+        try:
+            added, message = self._grab_adder(task)
+        except Exception as exc:
+            QMessageBox.critical(self, "加入失败", str(exc))
+            return
+        QMessageBox.information(self, "已加入抢课" if added else "提示", message)
+
     def _on_double_click(self, item) -> None:
         cls = self._row_classes.get(item.row())
         if not cls:
+            return
+        if p.class_is_full(cls):
+            self._ask_grab(cls)
             return
         if self._submitter is None:
             QMessageBox.information(self, "提示", "尚未登录，请先点「开始运行」获取数据。")
@@ -1860,7 +2100,8 @@ class AgentRunner(QObject):
 
     def __init__(self, llm_cfg: dict, request: str, previous: dict | None,
                  feedback: str, fetcher, catalog: list, groups: list,
-                 selected_codes: set, occupied: set) -> None:
+                 selected_codes: set, occupied: set,
+                 home_campus: str = "") -> None:
         super().__init__()
         self.llm_cfg = llm_cfg
         self.request = request
@@ -1871,6 +2112,7 @@ class AgentRunner(QObject):
         self.groups = groups
         self.selected_codes = selected_codes
         self.occupied = occupied
+        self.home_campus = home_campus
 
     def run(self) -> None:
         try:
@@ -1907,9 +2149,13 @@ class AgentRunner(QObject):
             details, failed = agent.fetch_details(
                 [item["code"] for item in items], self.fetcher)
             prepared = self._prepare(items, details, failed)
-            plan = agent.schedule(prepared, self.occupied, constraints)
+            plan = agent.schedule(prepared, self.occupied, constraints,
+                                  self.home_campus)
             if auto:
                 plan, prepared = self._top_up(plan, prepared, constraints)
+            plan["explanation"] = agent.explain(
+                constraints, plan, auto,
+                resolved["unresolved"], resolved["skipped"])
 
             plan.update({
                 "ok": True,
@@ -2015,12 +2261,15 @@ def _looks_full(reason: str) -> bool:
 
 
 class Worker(threading.Thread):
+    NET_BACKOFF = (30, 60, 120, 240, 480, 600)
+
     def __init__(self, phase: str, session: dict | None = None) -> None:
         super().__init__(daemon=True, name="dhu-" + phase)
         self.phase = phase
         self.session: dict = dict(session or {})
         self.stop_event = threading.Event()
         self.continue_event = threading.Event()
+        self.notify_cfg: dict = {}
 
     def request_stop(self) -> None:
         self.stop_event.set()
@@ -2029,18 +2278,21 @@ class Worker(threading.Thread):
     def request_continue(self) -> None:
         self.continue_event.set()
 
-    def _notify_user(self, message: str) -> None:
-        """连续登录失败后阻塞并通知用户。
+    def _notify_user(self, title: str, body: str = "", level: str = "info") -> None:
+        """Server酱推送（可选）；未配置时只写日志，不影响抢课。"""
+        state.push_log(level, title + (f"：{body}" if body else ""))
+        cfg = self.notify_cfg or {}
+        if not (cfg.get("enabled") and cfg.get("sendkey")):
+            return
+        ok, message = notify.serverchan_push(cfg["sendkey"], title, body)
+        if not ok:
+            state.push_log("warn", f"Server酱通知发送失败：{message}")
 
-        TODO: 通知渠道尚未确定，当前只写入日志并把界面置为"已阻塞"。
-              候选方案：Windows 原生 toast / QSystemTrayIcon 气泡 / 提示音 /
-                       邮件或 Webhook / 置顶弹窗。
-        """
-        state.push_log("error", message)
-        state.update(status="blocked", notify=message)
-
-    def _login_with_retry(self, username: str, password: str, reason: str) -> bool:
-        for attempt in range(1, MAX_RELOGIN_ATTEMPTS + 1):
+    def _login_with_retry(self, username: str, password: str, reason: str,
+                          attempts: int | None = None,
+                          notify_fail: bool = True) -> bool:
+        total = int(attempts or MAX_RELOGIN_ATTEMPTS)
+        for attempt in range(1, total + 1):
             if self.stop_event.is_set():
                 return False
             try:
@@ -2049,12 +2301,13 @@ class Worker(threading.Thread):
                 state.push_log("info", f"{reason}成功（第 {attempt} 次尝试）")
                 return True
             except Exception as exc:
-                state.push_log("warn", f"{reason}失败（{attempt}/{MAX_RELOGIN_ATTEMPTS}）：{exc}")
-                if attempt < MAX_RELOGIN_ATTEMPTS and not self.stop_event.wait(2.0):
+                state.push_log("warn", f"{reason}失败（{attempt}/{total}）：{exc}")
+                if attempt < total and not self.stop_event.wait(2.0):
                     continue
                 if self.stop_event.is_set():
                     return False
-        self._notify_user(f"连续 {MAX_RELOGIN_ATTEMPTS} 次{reason}失败，已阻塞运行，请人工处理")
+        if notify_fail:
+            self._notify_user(f"连续 {total} 次{reason}失败，请人工处理", level="error")
         return False
 
     def _ensure_session(self, username: str, password: str, reason: str) -> bool:
@@ -2073,7 +2326,8 @@ class Worker(threading.Thread):
     def run(self) -> None:
         try:
             (username, password, term_id, active_mode, proxy_enabled,
-             proxy_host, proxy_port, loop_interval, tasks) = load_config(CONFIG_PATH)
+             proxy_host, proxy_port, loop_interval, tasks, notify_cfg) = load_config(CONFIG_PATH)
+            self.notify_cfg = notify_cfg or {}
         except Exception as exc:
             state.push_log("error", f"读取 config.json 失败：{exc}")
             if self.phase == "fetch":
@@ -2134,16 +2388,48 @@ class Worker(threading.Thread):
             state.push_log("success",
                            f"应读未读课程：{pending['count']} 门，合计 {pending['total_credit']} 学分")
 
+    def _wait_backoff(self, failures: int) -> bool:
+        """按失败次数递增等待；返回 True 表示收到停止请求。"""
+        if failures < 3:
+            return self._sleep(2.0)
+        wait = self.NET_BACKOFF[min(failures - 3, len(self.NET_BACKOFF) - 1)]
+        state.push_log("info", f"连续 {failures} 次连不上，{wait} 秒后重试（不会退出）")
+        return self._sleep(wait)
+
+    def _alert_network(self, failures: int, exc) -> None:
+        self._notify_user(
+            "抢课中断：连不上选课系统",
+            f"- 时间：{datetime.now():%Y-%m-%d %H:%M:%S}\n"
+            f"- 连续失败：{failures} 次\n"
+            f"- 最近错误：{exc}\n"
+            f"- 已自动重试（30/60/120/240/480/600 秒），不会退出",
+            level="warn")
+
+    def _alert_success(self) -> None:
+        info = state.get_state().get("last_success") or {}
+        code = str(info.get("main_id") or "")
+        name = self._course_name(code) or code or "课程"
+        class_no = str(info.get("class_no") or "")
+        self._notify_user(
+            f"抢课成功：{name}",
+            f"- 课程：{name}（{code}）\n- 教学班：{class_no}\n"
+            f"- 时间：{datetime.now():%Y-%m-%d %H:%M:%S}",
+            level="success")
+
+    @staticmethod
+    def _course_name(code: str) -> str:
+        pending = state.get_state().get("pending") or {}
+        for group in pending.get("groups") or []:
+            for course in group.get("courses") or []:
+                if str(course.get("code")) == str(code):
+                    return str(course.get("name") or "")
+        return ""
+
     def _run_grab(self, username: str, password: str, term_id: int,
                   active_mode: str, loop_interval: float, tasks: list) -> None:
         state.update(active_mode=active_mode, status="running", success=False,
-                     round=0, query_count=0, notify="")
+                     round=0, query_count=0, notify="", last_success=None)
         state.push_log("info", f"抢课启动：模式 {active_mode}，任务 {len(tasks)} 个，间隔 {loop_interval}s")
-
-        if not self._ensure_session(username, password, "登录"):
-            if not self.stop_event.is_set():
-                state.update(status="error")
-            return
 
         active_tasks = [t for t in tasks if t.mode == active_mode]
         if not active_tasks:
@@ -2151,17 +2437,56 @@ class Worker(threading.Thread):
             state.update(status="idle")
             return
 
-        submit_h = self.session["submit"]
-        query_h = self.session["query"]
-        public_h = self.session["public"]
+        failures = 0
+        alerted = False
 
         try:
             while not self.stop_event.is_set():
                 state.update(status="running")
-                for task in active_tasks:
-                    if self.stop_event.is_set():
+
+                if not self.session.get("query"):
+                    if not self._login_with_retry(username, password, "登录",
+                                                  attempts=1, notify_fail=False):
+                        failures += 1
+                        state.push_log("warn", f"连接失败（{failures}）：登录未成功")
+                        if failures >= 3 and not alerted:
+                            self._alert_network(failures, "登录失败")
+                            alerted = True
+                        if self._wait_backoff(failures):
+                            break
+                        continue
+                    failures = 0
+                    alerted = False
+
+                submit_h = self.session["submit"]
+                query_h = self.session["query"]
+                public_h = self.session["public"]
+
+                try:
+                    for task in active_tasks:
+                        if self.stop_event.is_set():
+                            break
+                        run_task(task, submit_h, query_h, public_h, term_id)
+                except api.NetworkDown as exc:
+                    failures += 1
+                    state.push_log("warn", f"连接失败（{failures}）：{exc}")
+                    if failures >= 3 and not alerted:
+                        self._alert_network(failures, exc)
+                        alerted = True
+                    if self._wait_backoff(failures):
                         break
-                    run_task(task, submit_h, query_h, public_h, term_id)
+                    continue
+                except RestartRequired:
+                    state.push_log("warn", "触发重新登录（进程内）")
+                    self.session.pop("query", None)
+                    continue
+                except Exception as exc:
+                    state.push_log("error", f"运行异常，已停止：{type(exc).__name__}: {exc}")
+                    state.update(status="error")
+                    return
+
+                failures = 0
+                alerted = False
 
                 if self.stop_event.is_set():
                     break
@@ -2169,6 +2494,7 @@ class Worker(threading.Thread):
                 current = state.get_state()
                 state.update(round=current["round"] + 1)
                 if current["success"]:
+                    self._alert_success()
                     break
 
                 if active_mode == "Only_Submit":
@@ -2180,13 +2506,6 @@ class Worker(threading.Thread):
                         break
                 elif self._sleep(loop_interval):
                     break
-        except RestartRequired:
-            state.push_log("warn", "触发重新登录（进程内）")
-            self.session.pop("query", None)
-            if not self._login_with_retry(username, password, "重新登录"):
-                if not self.stop_event.is_set():
-                    state.update(status="error")
-                return
         except Exception as exc:
             state.push_log("error", f"运行异常，已停止：{type(exc).__name__}: {exc}")
             state.update(status="error")
@@ -2267,6 +2586,7 @@ class MainWindow(QMainWindow):
         self.grab_page.start_requested.connect(self._start_grab)
         self.grab_page.stop_requested.connect(self._stop)
         self.grab_page.continue_requested.connect(self._continue)
+        self.grab_page.save_requested.connect(self._save)
 
         self.statusBar().showMessage(f"配置文件：{CONFIG_PATH}")
 
@@ -2303,11 +2623,13 @@ class MainWindow(QMainWindow):
             "username": cfg["username"],
             "password": cfg["password"],
             "term_id": cfg["term_id"],
+            "campus": cfg["campus"],
             "active_mode": grab["active_mode"],
             "loop_interval": grab["loop_interval"],
             "proxy": cfg["proxy"],
             "tasks": grab["tasks"],
             "llm": cfg.get("llm") or {},
+            "notify": cfg.get("notify") or {},
         }
 
     def _save(self) -> bool:
@@ -2364,7 +2686,7 @@ class MainWindow(QMainWindow):
         if not selected.get("courses"):
             QMessageBox.information(self, "提示", "还没有已选课程数据，请先点「开始运行」获取。")
             return
-        TimetableDialog(self, selected).exec()
+        TimetableDialog(self, selected, self.config_page.campus_value()).exec()
 
     def _show_pending(self) -> None:
         snap = state.get_state()
@@ -2378,7 +2700,9 @@ class MainWindow(QMainWindow):
                              fetcher=self._fetch_course_classes,
                              submitter=self._submit_class,
                              offer_cache=self._offer_cache,
-                             offer_lock=self._offer_lock).exec()
+                             offer_lock=self._offer_lock,
+                             campus=self.config_page.campus_value(),
+                             grab_adder=self._add_grab_task).exec()
 
     def _clear_offer_cache(self) -> None:
         with self._offer_lock:
@@ -2411,6 +2735,32 @@ class MainWindow(QMainWindow):
         if not headers:
             raise RuntimeError("尚未登录，请先点「开始运行」获取数据。")
         return api.submit(f"cttId={class_no}&needMaterial=false", headers)
+
+    def _add_grab_task(self, task: dict) -> tuple[bool, str]:
+        """把一条抢课任务加入「抢课」页并保存（抢课线程从磁盘读任务）。"""
+        mode = str(task.get("mode") or "")
+        key = (mode, task.get("main_id"), tuple(task.get("target_ids") or []))
+        existing = {(t.get("mode"), t.get("main_id"), tuple(t.get("target_ids") or []))
+                    for t in self.grab_page.tasks}
+        if key in existing:
+            return False, "该任务已存在，未重复添加。"
+        self.grab_page.tasks.append(task)
+        self.grab_page._refresh_table()
+        self.grab_page._mark_dirty()
+        saved = self._save()
+
+        lines = [f"已加入抢课任务：{MODE_LABELS.get(mode, mode)}",
+                 f"课程 {task.get('main_id', '')}　"
+                 f"教学班 {', '.join(task.get('target_ids') or [])}"]
+        current = self.grab_page._current_mode()
+        if current != mode:
+            lines.append(f"当前激活模式是 {MODE_LABELS.get(current, current)}，"
+                         f"需切到 {MODE_LABELS.get(mode, mode)} 才会执行该任务。")
+        if mode == "FQTDLS":
+            lines.append("调课模式还需在「抢课」页编辑该任务，补全退课班号与回滚ID。")
+        if not saved:
+            lines.append("配置保存失败，请到「抢课」页手动保存。")
+        return True, "\n".join(lines)
 
     # ---------------- 选课 Agent ----------------
     def _fetch_course_detail(self, course_code: str) -> dict:
@@ -2477,50 +2827,65 @@ class MainWindow(QMainWindow):
             if request != self._agent_request:
                 self._agent_previous = None
             self._agent_request = request
-        if self._plan_dialog is not None:
-            self._plan_dialog.set_busy(True)
+
+        dialog = self._ensure_plan_dialog()
+        dialog.begin(feedback or request)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
         self._agent_running = True
         self.course_page.set_agent_running(True, "分析中…")
-        self.course_page.agent_log_line("正在解析需求…")
         runner = AgentRunner(llm_cfg, self._agent_request,
                              self._agent_previous, feedback,
                              self._fetch_course_detail, catalog, groups,
-                             selected_codes, occupied)
+                             selected_codes, occupied,
+                             self.config_page.campus_value())
         runner.finished.connect(self._on_agent_done)
         threading.Thread(target=runner.run, daemon=True).start()
 
     def _on_agent_done(self, plan: dict) -> None:
         self._agent_running = False
         self.course_page.set_agent_running(False, "已就绪")
-        if self._plan_dialog is not None:
-            self._plan_dialog.set_busy(False)
+        dialog = self._ensure_plan_dialog()
+        dialog.set_busy(False)
 
         if plan.get("ok"):
             self._plan = plan
             self._agent_previous = plan.get("constraints")
-            self.course_page.agent_log_line(
-                f"方案：{len(plan.get('courses') or [])} 门 / {plan.get('credits', 0)} 学分", "success")
+            summary = (f"方案：{len(plan.get('courses') or [])} 门 / "
+                       f"{plan.get('credits', 0)} 学分")
+            gap = next((line for line in str(plan.get("explanation") or "").splitlines()
+                        if line.startswith("未达成：")), "")
+            if gap:
+                summary += "；" + gap
+            dialog.add_message("agent", summary)
         else:
             self._plan = None
             if plan.get("constraints"):
                 self._agent_previous = plan["constraints"]
             message = plan.get("message") or plan.get("error") or "未生成方案"
-            self.course_page.agent_log_line(message, "warn")
+            dialog.add_message("agent", message)
         self._show_plan_dialog(plan)
 
-    def _show_plan_dialog(self, plan: dict) -> None:
+    def _ensure_plan_dialog(self) -> PlanDialog:
         if self._plan_dialog is None:
-            dialog = PlanDialog(self, plan, self._selected_courses())
+            dialog = PlanDialog(self, {"ok": False, "message": ""},
+                                self._selected_courses(),
+                                self.config_page.campus_value())
             dialog.revise_requested.connect(self._on_plan_revise)
             dialog.confirm_requested.connect(self._on_plan_confirm)
             dialog.finished.connect(self._on_plan_dialog_closed)
             self._plan_dialog = dialog
+        return self._plan_dialog
+
+    def _show_plan_dialog(self, plan: dict) -> None:
+        dialog = self._ensure_plan_dialog()
+        dialog.set_plan(plan)
+        if not dialog.isVisible():
             dialog.show()
-        else:
-            self._plan_dialog.set_plan(plan)
-            self._plan_dialog.raise_()
-            self._plan_dialog.activateWindow()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def _on_plan_dialog_closed(self, _result: int) -> None:
         self._plan_dialog = None
@@ -2548,17 +2913,20 @@ class MainWindow(QMainWindow):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        if self._plan_dialog is not None:
-            self._plan_dialog.set_busy(True)
-        self.course_page.agent_log_line("正在提交选课…")
+        dialog = self._plan_dialog
+        if dialog is not None:
+            dialog.add_message("user", "确认方案")
+            dialog.add_message("agent", "正在提交选课…")
+            dialog.set_busy(True)
         runner = EnrollRunner(plan, self._submit_class)
         runner.finished.connect(self._on_enroll_done)
         threading.Thread(target=runner.run, daemon=True).start()
 
     def _on_enroll_done(self, result: dict) -> None:
-        if self._plan_dialog is not None:
-            self._plan_dialog.set_busy(False)
-            self._plan_dialog.accept()
+        dialog = self._plan_dialog
+        if dialog is not None:
+            dialog.set_busy(False)
+            dialog.finish()
 
         ok = result.get("ok") or []
         failed = result.get("failed") or []
@@ -2587,13 +2955,15 @@ class MainWindow(QMainWindow):
                 self.tabs.setCurrentWidget(self.grab_page)
 
         for item in ok:
-            self.course_page.agent_log_line(f"选课成功：{item['name']}（{item['code']}）", "success")
+            if dialog is not None:
+                dialog.add_message("agent", f"选课成功：{item['name']}（{item['code']}）")
         for item in failed:
-            self.course_page.agent_log_line(
-                f"选课失败：{item['name']}（{item['code']}）— {item['reason']}", "error")
+            if dialog is not None:
+                dialog.add_message(
+                    "agent", f"选课失败：{item['name']}（{item['code']}）— {item['reason']}")
         for item in full:
-            self.course_page.agent_log_line(
-                f"已满，加入抢课：{item['name']}（{item['code']}）", "warn")
+            if dialog is not None:
+                dialog.add_message("agent", f"已满，加入抢课：{item['name']}（{item['code']}）")
 
         lines = [f"成功 {len(ok)} 门，失败 {len(failed)} 门，已满 {len(full)} 门"]
         if added:
@@ -2603,7 +2973,8 @@ class MainWindow(QMainWindow):
         if failed:
             lines.append("失败详情：" + "；".join(
                 f"{i['name']}（{i['reason']}）" for i in failed))
-        QMessageBox.information(self, "选课结果", "\n".join(lines))
+        if dialog is not None:
+            dialog.add_message("agent", "；".join(lines))
 
     # ---------------- 状态刷新 ----------------
     def _tick(self) -> None:
@@ -2618,6 +2989,7 @@ class MainWindow(QMainWindow):
 
         snap = state.get_state()
         self.grab_page.refresh(snap)
+        self.course_page.set_campus(self.config_page.campus_value())
         self.course_page.update_from_state(snap)
         llm_cfg = self.config_page.llm_values()
         self.course_page.set_agent_config(llm_cfg["base_url"], llm_cfg["api_key"], llm_cfg["model"])

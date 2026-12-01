@@ -5,7 +5,7 @@
 [![Issues](https://img.shields.io/github/issues/CoffeeCat0667/DHU_Course_Selection_Assistant?style=flat-square&label=Issues)](https://github.com/CoffeeCat0667/DHU_Course_Selection_Assistant/issues)
 [![Repo Size](https://img.shields.io/github/repo-size/CoffeeCat0667/DHU_Course_Selection_Assistant?style=flat-square&label=Size)](https://github.com/CoffeeCat0667/DHU_Course_Selection_Assistant)
 
-[![Version](https://img.shields.io/badge/Version-3.2-blue?style=flat-square)](https://github.com/CoffeeCat0667/DHU_Course_Selection_Assistant)
+[![Version](https://img.shields.io/badge/Version-3.2.1-blue?style=flat-square)](https://github.com/CoffeeCat0667/DHU_Course_Selection_Assistant)
 [![Python](https://img.shields.io/badge/Python-3.14-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?style=flat-square&logo=windows&logoColor=white)](https://www.microsoft.com/windows)
 [![PySide6](https://img.shields.io/badge/GUI-PySide6%206-41CD52?style=flat-square&logo=qt&logoColor=white)](https://doc.qt.io/qtforpython/)
@@ -13,7 +13,7 @@
 
 东华大学（DHU）选课系统的 Windows 桌面辅助工具。
 
-当前版本 **Ver3.2** —— 单进程 PySide6 桌面应用，不需要 Web 面板，也不需要 Tkinter 配置器。
+当前版本 **Ver3.2.1** —— 单进程 PySide6 桌面应用，不需要 Web 面板，也不需要 Tkinter 配置器。
 
 ---
 
@@ -23,17 +23,27 @@
 
 | 标签 | 内容 |
 | --- | --- |
-| **配置** | 账号信息（学号 / 密码 / 学期）+ 代理设置 |
+| **配置** | 账号信息（学号 / 密码 / 学期 / 校区）+ 代理设置 + LLM + 可选 Server酱通知 |
 | **选课** | 当前已选课程、总学分、当前课程表、应读未读课程 |
 | **抢课** | 循环设置、激活模式、任务列表、实时监控与抢课控制 |
 
 ### 选课页
 
-- **当前已选课程**：课程代码 / 课程名称 / 学分 / 课程类别 / 组班 / 任课教师，并汇总总学分
+- **当前已选课程**：课程代码 / 课程名称 / 学分 / 课程类别 / 组班 / 任课教师 / 校区，并汇总总学分
 - **查看当前课程表**：**13 节 × 7 天**网格，每格标注课程名、上课周次（第 n-n 周）与上课地点，每门课一种底色
 - **查看应读未读课程**：按课程类别分组（必修 / 选修），每个类别显示**要求学分 / 已修学分**；本学期已选的课程**黄色高亮**并标注「已选」
   - **双击任意课程**可查看该课程**本学期的开课情况**：所有教学班、任课教师、已录 ÷ 名额、上课周次、上课时间、上课地点
   - 该课程本学期不开课时显示 **「无 —— 本学期不开课」**
+  - 在开课情况里**双击教学班**：未满 → 直接提交选课；**已满 → 不提交**，弹出「直接提交 / 查询后抢课 / 查询后调课」三选一，确认后把对应任务加入「抢课」页（调课模式还需在抢课页补全退课班号 / 回滚ID）
+
+### 校区提醒
+
+在「配置」页选择校区后，对面校区的课程会被标出来，提醒谨慎选择：
+
+- **松江校区**：`X教xxx`、`中主xxx` 等教室 → 标为「⚠ 跨校区」（延安路）
+- **延安路校区**：`松xxxx`、`图文`、`x号学院楼` 等教室 → 标为「⚠ 跨校区」（松江）
+
+标记会出现在「当前已选课程」（校区列 + 浅橙底色）、「查看当前课程表」（格子内 ⚠）、「查看应读未读课程」（状态列）。Agent 自动排课**不会安排跨校区课程**，并在方案说明里写明被排除的门数。
 
 ### 选课 Agent
 
@@ -46,9 +56,10 @@
    - 不在应读未读里的课程，直接写 **6 位课程代码**（任意本学期开课课程都能现场抓取）
    - 需求太模糊（没说课程、也没给学分上限）时，Agent 会先**主动提问**，在预览窗口里回答后点「重新排课」继续
    - 按学分补足时，若某门课本学期不开课/抓取失败，会自动换下一门补位（最多两轮）
-3. 弹出「选课方案预览」：13 × 7 课表（灰色为已选课程）、教学班清单、已满课程标红
-4. 不满意可在预览窗口里写修正意见点「重新排课」，支持多轮修正
-5. 点「确认方案」：逐门提交选课；**已满的课程自动写入「抢课」页的 FQTS 任务**并切到 FQTS 模式、自动保存配置
+3. 立即弹出**选课窗口**：解析进度、Agent 提问、多轮修正与选课结果都在这个窗口里，选课页只保留首次输入框
+4. 窗口内展示 13 × 7 课表（灰色为已选课程）、教学班清单、已满课程标红；不满意可直接在窗口下方写修正意见点「重新排课」
+5. 窗口顶部有**方案说明**：目标与实际、选课依据与排课规则、**每门课的选班理由**，以及未达成目标的具体原因（不开课 / 时间冲突 / 避让排除等）
+6. 点「确认方案」：逐门提交选课；**已满的课程自动写入「抢课」页的 FQTS 任务**并切到 FQTS 模式、自动保存配置
 
 > 排课只按 `(星期, 节次)` 判断冲突（忽略周次差异，偏保守）；避让规则按硬约束执行，排不下会如实列出原因。
 
@@ -61,7 +72,9 @@
 | `FQTDLS` | 调课模式 | 退旧课后选新课，失败自动回滚 |
 
 - 实时监控：状态卡片（激活模式 / 当前状态 / 选课结果 / 已完成轮次 / 查询次数）+ 分级着色日志
-- 登录失效后自动重新登录（进程内进行，连续失败 5 次则阻塞并提示，不再重启进程）
+- 登录失效后自动重新登录（进程内进行）
+- **网络中断自动重试**：连续 3 次连不上（不可达 / 被跳转到 `webproxy.dhu.edu.cn`）后，按 30/60/120/240/480/600 秒递增等待并继续重试，**不会退出抢课**
+- **可选 Server酱通知**：「配置」页填 SendKey 后，连接失败 3 次与抢课成功都会推送到微信；不配置则完全不发，抢课照常
 - 可选 HTTP 代理
 
 ---
@@ -101,6 +114,7 @@ copy config.example.json config.json
 | --- | --- |
 | `username` / `password` | 学号与密码 |
 | `term_id` | 学期编号，见下方对照 |
+| `campus` | 校区：`松江` / `延安路`，用于跨校区提醒与 Agent 排课 |
 | `active_mode` | 本次启用的模式，需与任务的 `mode` 一致 |
 | `loop_interval` | 轮询间隔（秒），仅 FQTS / FQTDLS 模式生效 |
 | `proxy` | 代理设置，`enabled: false` 时忽略 |
@@ -109,6 +123,7 @@ copy config.example.json config.json
 | `tasks[].target_ids` | 目标教学班 ID，可填多个 |
 | `tasks[].del_class_no` | 退课班号，仅 FQTDLS 模式需要 |
 | `tasks[].del_raw_id` | 回滚 ID，仅 FQTDLS 模式需要 |
+| `notify` | Server酱通知：`enabled` + `sendkey`，可留空（不影响抢课） |
 
 ### 学期编号（term_id）
 
@@ -158,11 +173,21 @@ config.json     本地配置文件
 
 ## 更新日志
 
+### Ver3.2.1
+
+- 「抢课」页新增**保存配置**按钮
+- 抢课**断网自动重试**：连续 3 次连不上（不可达 / 跳转 `webproxy.dhu.edu.cn`）后按 30/60/120/240/480/600 秒递增重试，**不再退出**
+- 新增可选 **Server酱** 微信通知：连接失败 3 次 / 抢课成功时推送；未配置则不发，抢课照常
+- 已满课程双击改为加入抢课任务（直接提交 / 查询后抢课 / 查询后调课）
+- 选课方案窗口内完成全部对话，并给出方案说明：目标对照、每门课选班理由、未达成原因
+- 新增**校区设置**：跨校区课程在已选课程 / 课程表 / 应读未读课程中标记，Agent 自动排课排除跨校区课程
+
 ### Ver3.2
 
 - 新增**选课 Agent**：自然语言选课要求 → 自动排课 → 方案预览 → 多轮修正 → 一键选课
 - 课程范围不再限于应读未读：任意本学期开课课程按 **6 位课程代码**现场抓取（`initACC`）
 - 已满课程在预览中标红，确认后自动写入「抢课」页的 FQTS 任务并切换模式、保存配置
+- Agent 支持主动提问、学分/门数目标、失败自动补位
 
 ### Ver3.1
 

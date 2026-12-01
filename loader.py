@@ -12,7 +12,8 @@ class Task:
 
 
 def load_config(path: str = "config.json") -> tuple:
-    """Returns (username, password, term_id, active_mode, proxy_enabled, proxy_host, proxy_port, loop_interval, tasks)"""
+    """Returns (username, password, term_id, active_mode, proxy_enabled,
+    proxy_host, proxy_port, loop_interval, tasks, notify)"""
     with open(path, 'r', encoding='utf-8') as f:
         data = json.load(f)
     username = data.get("username", "")
@@ -24,6 +25,7 @@ def load_config(path: str = "config.json") -> tuple:
     proxy_host = proxy.get("host", "localhost")
     proxy_port = proxy.get("port", 8888)
     loop_interval = float(data.get("loop_interval", 3))
+    notify = data.get("notify") or {}
     tasks = [
         Task(
             main_id=t.get("main_id", ""),
@@ -34,4 +36,7 @@ def load_config(path: str = "config.json") -> tuple:
         )
         for t in data.get("tasks", [])
     ]
-    return username, password, term_id, active_mode, proxy_enabled, proxy_host, proxy_port, loop_interval, tasks
+    return (username, password, term_id, active_mode, proxy_enabled,
+            proxy_host, proxy_port, loop_interval, tasks,
+            {"enabled": bool(notify.get("enabled")),
+             "sendkey": str(notify.get("sendkey", ""))})

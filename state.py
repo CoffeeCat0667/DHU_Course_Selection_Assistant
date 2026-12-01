@@ -19,6 +19,7 @@ _state = {
     "round": 0,
     "query_count": 0,
     "notify": "",            # 阻塞时给用户的通知文本
+    "last_success": None,    # 最近一次抢课成功：{main_id, class_no}
     "selected": None,        # 选课页数据：{status, semester, courses, total_credit, ...}
     "pending": None,         # 应读未读课程：{groups, count, total_credit}
     "logs": [],              # [{id, time, level, msg}]
@@ -36,6 +37,7 @@ def reset(**kwargs):
             "round": 0,
             "query_count": 0,
             "notify": "",
+            "last_success": None,
             "selected": None,
             "pending": None,
             "logs": [],
