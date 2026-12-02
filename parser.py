@@ -386,12 +386,15 @@ def _to_int(value) -> int:
         return 0
 
 
-def parse_pending_courses(ts_data: dict) -> dict:
+def parse_pending_courses(ts_data: dict, term_code: str = "") -> dict:
     """培养方案中「应读未读」的课程，按课程类别分组。
 
     判定：tsCourses.crScores[课程编号] 中不存在任何非空成绩（即从未出分）。
+    另按 term_code（如 20262027a）区分：
+      - 本学期选的（当前学期记录、未出分）→ current_codes
+      - 上学期选的但还没出分 → previous_codes（Agent 不应再选）
     返回：{groups:[{category, courses:[{code,name,credit,plan}], credit, count}],
-           count, total_credit}
+           count, total_credit, previous_codes, current_codes}
     """
     ts = (ts_data or {}).get("tsCourses") or {}
 
@@ -414,6 +417,20 @@ def parse_pending_courses(ts_data: dict) -> dict:
 
     scores = ts.get("crScores") or {}
     required_map = ts.get("tsCredits") or {}
+    previous_codes: list[str] = []
+    current_codes: list[str] = []
+    if term_code:
+        for code, records in scores.items():
+            recs = [r for r in records or [] if isinstance(r, list) and r]
+            if not recs:
+                continue
+            has_current = any(str(r[0]) == term_code for r in recs)
+            prev_null = any(str(r[0]) < term_code and len(r) > 1 and r[1] is None
+                            for r in recs)
+            if has_current:
+                current_codes.append(str(code))
+            elif prev_null:
+                previous_codes.append(str(code))
     grouped: dict = {}
     earned: dict = {}
     total = 0.0
@@ -448,4 +465,6 @@ def parse_pending_courses(ts_data: dict) -> dict:
         "groups": groups,
         "count": sum(g["count"] for g in groups),
         "total_credit": round(total, 2),
+        "previous_codes": sorted(previous_codes),
+        "current_codes": sorted(current_codes),
     }

@@ -20,11 +20,16 @@ PLAN_ORDER = {"大一上": 1, "大一下": 2, "大二上": 3, "大二下": 4,
 SYSTEM_PROMPT = (
     "你是选课需求解析器。只输出一个 JSON 对象，不要输出解释、不要代码块。\n"
     "字段：\n"
-    "- courses：字符串数组。用户明确点名的课程名称或 6 位课程代码；"
+    "- courses：字符串数组。只填**本轮**用户明确点名的课程名称或 6 位课程代码；"
+    "上一轮方案里的课程由程序自动保留，不要重复填进来；"
     "没点名、或说「任意 / 随便 / 都行」就给 []。\n"
+    "- exclude：字符串数组。用户明确说不要选的课程名称或代码"
+    "（例如「不要选计算思维、概率论」→ [\"计算思维\", \"概率论\"]）；没提给 []。\n"
     "- avoid_days：字符串数组，取值只能是 周一/周二/周三/周四/周五/周六/周日；"
     "用户不想上课的星期。\n"
-    "- avoid_periods：整数数组，取值 1-13；用户不想上课的节次（不想上早八就是 1,2,3,4）。\n"
+    "- avoid_periods：整数数组，取值 1-13；用户不想上课的节次。"
+    "「早八」只指第 1 节（8:15 开始），对应 [1] 或 [1,2]，绝不能填 3、4 节；"
+    "只有用户明确说「上午都别排」才用 [1,2,3,4]。\n"
     "- max_credit：数字或 null。学分目标：「至少 6 学分」「不超过 6 学分」「凑 6 学分」都填 6；"
     "没提给 null。\n"
     "- course_count：整数或 null。用户明确要几门课（「再选一门」→ 1，「选两门」→ 2）；"
@@ -32,7 +37,10 @@ SYSTEM_PROMPT = (
     "- question：字符串或 null。只有当 courses、max_credit、course_count 全为空时，"
     "才用一句中文提问，并给出具体可选项"
     "（例如「要按必修缺口随便选 1 门，还是凑到某个学分数？」）；其余情况一律给 null。\n"
-    "多轮修正时，把上一轮约束与本轮反馈合并，输出合并后的完整 JSON。"
+    "- reset：布尔。用户说「只要 / 全部换成 / 重新排」等要丢弃上一轮方案时给 true，"
+    "否则给 false。\n"
+    "多轮修正时，把上一轮约束与本轮反馈合并，输出合并后的完整 JSON；"
+    "上一轮排除过的课程要保留在 exclude 里，除非用户明确说可以选。"
 )
 
 
@@ -41,7 +49,7 @@ class AgentError(Exception):
 
 
 def parse_requirements(llm_cfg: dict, text: str, previous: dict | None = None,
-                       feedback: str = "") -> dict:
+                       feedback: str = "", previous_plan: list | None = None) -> dict:
     """自然语言 → 结构化约束。"""
     base = (llm_cfg or {}).get("base_url", "")
     key = (llm_cfg or {}).get("api_key", "")
@@ -51,7 +59,15 @@ def parse_requirements(llm_cfg: dict, text: str, previous: dict | None = None,
 
     user = (text or "").strip() or "（无）"
     if previous:
-        user += "\n\n上一轮约束：" + json.dumps(previous, ensure_ascii=False)
+        context = {k: v for k, v in previous.items() if k not in ("courses", "reset")}
+        if context:
+            user += "\n\n上一轮约束（不含 courses）：" + json.dumps(context, ensure_ascii=False)
+    if previous_plan:
+        plan_text = "；".join(
+            f"{c.get('code')} {c.get('name') or ''}" for c in previous_plan[:40])
+        user += ("\n\n上一轮方案：" + plan_text
+                 + "\n默认保留上一轮方案中的课程；用户说「加 / 也加上 / 再加」"
+                   "就在保留的基础上追加；只有明确说「不要 / 去掉 / 删除 / 只要」时才移除。")
     if feedback:
         user += "\n\n本轮修正意见：" + feedback
 
@@ -59,7 +75,73 @@ def parse_requirements(llm_cfg: dict, text: str, previous: dict | None = None,
                           [{"role": "system", "content": SYSTEM_PROMPT},
                            {"role": "user", "content": user}],
                           temperature=0.0)
-    return normalize_constraints(_loads(reply))
+    return _clamp_early_eight(normalize_constraints(_loads(reply)), text, feedback)
+
+
+def _clamp_early_eight(constraints: dict, *texts) -> dict:
+    """「早八」只约束第 1 节（最多到第 2 节），避免模型把上午 1-4 节全排除。"""
+    haystack = "".join(str(t or "") for t in texts)
+    if "早八" in haystack and "上午" not in haystack:
+        periods = {1} | {p for p in constraints.get("avoid_periods") or [] if p <= 2}
+        constraints["avoid_periods"] = sorted(periods)
+    return constraints
+
+
+MAP_PROMPT = (
+    "你是课程名称匹配器。用户常用简称、漏写括号或中文数字来指代课程"
+    "（例如「大学物理一」「大学物理A1」都可能是「大学物理A(1)」）。\n"
+    "下面给你课程目录（每行：代码 名称）和两组词：想选的课程、想排除的课程。\n"
+    "请把每个词映射到目录中最匹配的课程代码；无法确定就给 null，不要猜。\n"
+    "只输出 JSON，不要解释：\n"
+    "{\"courses\": {\"词\": \"代码或null\"}, \"exclude\": {\"词\": \"代码或null\"}}\n"
+    "6 位数字词直接原样作为代码返回；只能使用目录里出现过的代码。"
+)
+
+
+def map_courses(llm_cfg: dict, constraints: dict, catalog: list[dict],
+                limit: int = 400) -> dict:
+    """让模型把用户说的课程名映射到目录代码；返回 {courses: {...}, exclude: {...}}。"""
+    tokens_c = [str(t) for t in constraints.get("courses") or []]
+    tokens_x = [str(t) for t in constraints.get("exclude") or []]
+    if not tokens_c and not tokens_x:
+        return {"courses": {}, "exclude": {}}
+
+    base = (llm_cfg or {}).get("base_url", "")
+    key = (llm_cfg or {}).get("api_key", "")
+    model = (llm_cfg or {}).get("model", "")
+    if not (base and key and model):
+        return {"courses": {}, "exclude": {}}
+
+    lines = [f"{c.get('code')} {c.get('name')}" for c in (catalog or [])[:limit]]
+    user = ("课程目录：\n" + "\n".join(lines)
+            + "\n\n想选的课程：" + json.dumps(tokens_c, ensure_ascii=False)
+            + "\n想排除的课程：" + json.dumps(tokens_x, ensure_ascii=False))
+    reply = llm.chat_once(base, key, model,
+                          [{"role": "system", "content": MAP_PROMPT},
+                           {"role": "user", "content": user}],
+                          temperature=0.0)
+    return _clean_mapping(_loads(reply), catalog)
+
+
+def _clean_mapping(raw: dict, catalog: list[dict]) -> dict:
+    valid = {str(c.get("code")) for c in catalog or []}
+    result = {"courses": {}, "exclude": {}}
+    for field in ("courses", "exclude"):
+        block = (raw or {}).get(field)
+        if not isinstance(block, dict):
+            continue
+        for token, code in block.items():
+            token = str(token).strip()
+            if not token:
+                continue
+            text = str(code).strip() if code is not None else ""
+            if re.fullmatch(r"\d{6}", text):
+                result[field][token] = text
+            elif text in valid:
+                result[field][token] = text
+            else:
+                result[field][token] = None
+    return result
 
 
 def _loads(reply: str) -> dict:
@@ -88,6 +170,12 @@ def normalize_constraints(raw: dict) -> dict:
         token = str(token).strip()
         if token:
             courses.append(token)
+
+    exclude = []
+    for token in (raw or {}).get("exclude") or []:
+        token = str(token).strip()
+        if token:
+            exclude.append(token)
 
     days = [d for d in (raw or {}).get("avoid_days") or [] if d in WEEKDAYS]
 
@@ -123,6 +211,8 @@ def normalize_constraints(raw: dict) -> dict:
 
     return {
         "courses": list(dict.fromkeys(courses)),
+        "exclude": list(dict.fromkeys(exclude)),
+        "reset": bool((raw or {}).get("reset")),
         "avoid_days": list(dict.fromkeys(days)),
         "avoid_periods": sorted(set(periods)),
         "max_credit": credit,
@@ -132,24 +222,53 @@ def normalize_constraints(raw: dict) -> dict:
 
 
 def resolve_courses(constraints: dict, catalog: list[dict],
-                    selected_codes: set[str]) -> dict:
-    """课程名/代码 → 目录条目。代码可以不在目录里（现场抓取）。"""
+                    selected_codes: set[str],
+                    mapping: dict | None = None) -> dict:
+    """课程名/代码 → 目录条目。
+
+    优先用模型给出的映射（mapping）；模型没给的词才用本地精确/子串兜底。
+    """
     items, unresolved, skipped = [], [], []
     seen: set[str] = set()
+    by_code = {str(c.get("code")): c for c in catalog or []}
+    course_map = (mapping or {}).get("courses") or {}
+    exclude_map = (mapping or {}).get("exclude") or {}
+
+    exclude_codes = {str(v) for v in exclude_map.values() if v}
+    exclude = list(constraints.get("exclude") or []) + sorted(exclude_codes)
+
     for token in constraints.get("courses") or []:
-        hit = _match(token, catalog)
-        if hit is None:
-            unresolved.append(token)
+        token = str(token)
+        if re.fullmatch(r"\d{6}", token):
+            hit = {"code": token, "name": "", "credit": None,
+                   "category": "", "plan": "", "source": "code"}
+        elif token in course_map:
+            code = course_map[token]
+            if not code:
+                unresolved.append(token)
+                continue
+            hit = dict(by_code.get(str(code)) or {"code": str(code), "name": "",
+                                                  "credit": None, "category": "",
+                                                  "plan": ""})
+            hit["source"] = "catalog" if hit.get("name") else "code"
+        else:
+            hit = _match(token, catalog)
+            if hit is None:
+                unresolved.append(token)
+                continue
+        if _is_excluded(hit, exclude):
+            skipped.append(f"{hit.get('name') or token}（已排除）")
             continue
         code = hit["code"]
         if code in selected_codes:
-            skipped.append(f"{hit.get('name') or token}（本学期已选）")
+            skipped.append(f"{hit.get('name') or token}（已选过，跳过）")
             continue
         if code in seen:
             continue
         seen.add(code)
         items.append(hit)
-    return {"items": items, "unresolved": unresolved, "skipped": skipped}
+    return {"items": items, "unresolved": unresolved, "skipped": skipped,
+            "exclude_codes": sorted(exclude_codes)}
 
 
 def _match(token: str, catalog: list[dict]) -> dict | None:
@@ -170,16 +289,46 @@ def _match(token: str, catalog: list[dict]) -> dict | None:
     return None
 
 
+def _mentioned(token: str, text: str) -> bool:
+    """本轮消息是否提到这门课（允许简称：任意相邻两字命中即可）。"""
+    token, text = str(token or ""), str(text or "")
+    if not token or not text:
+        return False
+    if token in text:
+        return True
+    if len(token) < 2:
+        return False
+    return any(token[i:i + 2] in text for i in range(len(token) - 1))
+
+
 def _norm(text) -> str:
     return re.sub(r"\s+", "", str(text or ""))
 
 
+def _is_excluded(course: dict, exclude, exclude_codes=None) -> bool:
+    """课程是否命中「不要选」列表（代码或名称子串匹配）。"""
+    code = _norm((course or {}).get("code"))
+    if code and exclude_codes and code in {_norm(c) for c in exclude_codes}:
+        return True
+    if not exclude:
+        return False
+    name = _norm((course or {}).get("name"))
+    for token in exclude:
+        text = _norm(token)
+        if not text:
+            continue
+        if text == code or text in name:
+            return True
+    return False
+
+
 def auto_fill(groups: list[dict], max_credit: float | None,
               selected_codes: set[str] | None = None,
-              count: int | None = None) -> list[dict]:
+              count: int | None = None,
+              exclude=None, exclude_codes=None) -> list[dict]:
     """必修补足：按学分目标或门数目标，从必修缺口里挑课。
 
-    selected_codes 里的课程本学期已经选过，必须跳过。
+    selected_codes 里的课程本学期已经选过，必须跳过；exclude 里的课程不选。
     """
     if not max_credit and not count:
         return []
@@ -202,6 +351,8 @@ def auto_fill(groups: list[dict], max_credit: float | None,
                            float(c.get("credit") or 0)))
         for course in courses:
             if str(course.get("code")) in skip:
+                continue
+            if _is_excluded(course, exclude, exclude_codes):
                 continue
             credit = float(course.get("credit") or 0)
             if max_credit and total + credit > max_credit:
@@ -276,18 +427,60 @@ def schedule(items: list[dict], occupied: set, constraints: dict,
             len(s.get("slots") or []),
         ))
         prepared.append({**item, "_candidates": candidates,
+                         "explicit": item.get("source") in ("catalog", "code"),
                          "_blocked_avoid": blocked_avoid,
                          "_blocked_occupied": blocked_occupied,
                          "_blocked_cross": blocked_cross})
 
+    def _rank(item):
+        if item.get("explicit"):
+            return 0
+        return 1 if item.get("source") == "previous" else 2
+
+    def _greedy(order_key, section_key):
+        kept: list = []
+        used = set(occupied)
+        for item in sorted(prepared, key=order_key):
+            for section in sorted(item["_candidates"], key=section_key):
+                cells = section_cells(section)
+                if not (cells & used):
+                    used |= cells
+                    kept.append(item)
+                    break
+        return kept
+
+    def _by_few(section):
+        return (bool(section.get("full")), len(section_cells(section)))
+
+    def _by_room(section):
+        return (bool(section.get("full")),
+                -(int(section.get("capacity") or 0) - int(section.get("enrolled") or 0)))
+
+    # 多试几种顺序，取“学分最多、门数最多”的那组，避免只按候选数丢课
+    options = [
+        _greedy(lambda c: (_rank(c), -float(c.get("credit") or 0),
+                           len(c["_candidates"])), _by_room),
+        _greedy(lambda c: (_rank(c), -float(c.get("credit") or 0),
+                           len(c["_candidates"])), _by_few),
+        _greedy(lambda c: (_rank(c), -(float(c.get("credit") or 0)
+                                       / max(1, len(c["_candidates"])))), _by_room),
+    ]
+    remaining = max(options, key=lambda xs: (
+        round(sum(float(c.get("credit") or 0) for c in xs), 2), len(xs)))
+
     chosen: dict = {}
-    remaining = list(prepared)
-    dropped: list[dict] = []
-    while remaining and not _solve(remaining, set(occupied), chosen):
-        victim = min(remaining, key=lambda c: len(c["_candidates"]))
-        remaining = [c for c in remaining if c is not victim]
-        dropped.append(victim)
-        chosen.clear()
+    if not _solve(remaining, set(occupied), chosen):
+        chosen = {}
+        remaining = list(prepared)
+        while remaining and not _solve(remaining, set(occupied), chosen):
+            pool = [c for c in remaining if c.get("source") == "auto"]
+            if not pool:
+                pool = [c for c in remaining if not c.get("explicit")] or remaining
+            victim = min(pool, key=lambda c: len(c["_candidates"]))
+            remaining = [c for c in remaining if c is not victim]
+            chosen.clear()
+    kept_ids = {id(c) for c in remaining}
+    dropped = [c for c in prepared if id(c) not in kept_ids]
 
     placed = []
     for item in remaining:
@@ -373,9 +566,13 @@ def explain(constraints: dict, plan: dict, auto: bool = False,
 
     lines = ["目标：" + ("；".join(goals) if goals else "未指定")]
     lines.append(f"实际：{count} 门 / {credits:g} 学分")
-    lines.append("选课依据：" + (
-        "按必修学分缺口，从计划学期最早、学分最小的课程开始补足"
-        if auto else "按你点名的课程/代码抓取本学期教学班"))
+    if auto:
+        basis = ("你点名的课程优先，其余按必修学分缺口补足"
+                 if constraints.get("courses")
+                 else "按必修学分缺口，从计划学期最早、学分最小的课程开始补足")
+    else:
+        basis = "按你点名的课程/代码抓取本学期教学班"
+    lines.append("选课依据：" + basis)
 
     rules = ["在满足避让且不与已选课程冲突的前提下，优先选择仍有余量的教学班"]
     if plan.get("home_campus"):
@@ -385,6 +582,12 @@ def explain(constraints: dict, plan: dict, auto: bool = False,
     if constraints.get("avoid_periods"):
         rules.append("避开第 " + "、".join(str(p) for p in constraints["avoid_periods"]) + " 节")
     lines.append("排课规则：" + "；".join(rules))
+    if constraints.get("exclude"):
+        lines.append("已排除：" + "、".join(constraints["exclude"]))
+    aliases = plan.get("aliases") or {}
+    if aliases:
+        lines.append("名称识别：" + "；".join(
+            f"{token} → {name}" for token, name in aliases.items()))
 
     if courses:
         lines.append("选课明细：")
@@ -400,6 +603,8 @@ def explain(constraints: dict, plan: dict, auto: bool = False,
                 why = "你点名指定（目录匹配）"
             elif source == "code":
                 why = "你点名指定（课程代码）"
+            elif source == "previous":
+                why = "保留上一轮方案"
             else:
                 why = "指定课程"
 
@@ -511,6 +716,20 @@ def occupied_from_selected(courses: list[dict]) -> set:
 # 自检：python agent.py
 # ---------------------------------------------------------------------------
 def _selfcheck() -> None:
+    assert _loads('```json\n{"a": 1}\n```') == {"a": 1}
+    assert _mentioned("马克思主义基本原理", "马克思，凑到30学分")
+    assert not _mentioned("马克思主义基本原理", "选大约30学分的课程，不要选早八")
+    assert _mentioned("216011", "加 216011 这门")
+    original_chat = llm.chat_once
+    llm.chat_once = lambda *a, **k: '{"courses": {"大学物理一": "216061"}, "exclude": {}}'
+    try:
+        mapped = map_courses({"base_url": "x", "api_key": "k", "model": "m"},
+                             {"courses": ["大学物理一"], "exclude": []},
+                             [{"code": "216061", "name": "大学物理A(1)"}])
+        assert mapped["courses"]["大学物理一"] == "216061", mapped
+    finally:
+        llm.chat_once = original_chat
+
     sec_a = {"class_no": "1", "capacity": 10, "enrolled": 2, "full": False,
              "slots": [{"periods": [(0, 1)]}]}
     sec_b = {"class_no": "2", "capacity": 10, "enrolled": 10, "full": True,
@@ -525,7 +744,8 @@ def _selfcheck() -> None:
     ]
     plan = schedule(items, {(2, 3)}, {"avoid_days": [], "avoid_periods": []})
     assert len(plan["courses"]) == 2, plan
-    assert plan["courses"][0]["section"]["class_no"] == "1", "有名额的班优先"
+    chosen_a = next(c for c in plan["courses"] if c["code"] == "A")
+    assert chosen_a["section"]["class_no"] == "1", "有名额的班优先"
     assert plan["full_count"] == 0
 
     clash = schedule([items[0]], {(0, 1)}, {})
@@ -563,6 +783,86 @@ def _selfcheck() -> None:
     assert normalize_constraints({"question": "null"})["question"] is None
     assert normalize_constraints({"course_count": "2"})["course_count"] == 2
     assert normalize_constraints({"course_count": 0})["course_count"] is None
+    assert normalize_constraints({"exclude": ["计算思维", "概率论"]})["exclude"] == [
+        "计算思维", "概率论"]
+
+    early = _clamp_early_eight(
+        normalize_constraints({"avoid_periods": [1, 2, 3, 4]}), "别排早八")
+    assert early["avoid_periods"] == [1, 2], early
+    keep = _clamp_early_eight(
+        normalize_constraints({"avoid_periods": [1, 2, 3, 4]}), "别排早八，上午都别排")
+    assert keep["avoid_periods"] == [1, 2, 3, 4], keep
+
+    groups = [{"category": "通识教育-必修课", "required": 10, "earned": 0,
+               "courses": [{"code": "1", "name": "计算思维与人工智能", "credit": 3, "plan": "大一上"},
+                           {"code": "2", "name": "概率论与数理统计", "credit": 3, "plan": "大二上"},
+                           {"code": "3", "name": "材料力学", "credit": 4, "plan": "大二下"}]}]
+    picks = auto_fill(groups, 30, set(), None, ["计算思维", "概率论"])
+    assert [p["code"] for p in picks] == ["3"], picks
+    resolved = resolve_courses({"courses": ["计算思维与人工智能", "材料力学"],
+                                "exclude": ["计算思维"]},
+                               [{"code": "1", "name": "计算思维与人工智能", "credit": 3},
+                                {"code": "3", "name": "材料力学", "credit": 4}], set())
+    assert [i["code"] for i in resolved["items"]] == ["3"], resolved
+    assert any("已排除" in s for s in resolved["skipped"]), resolved
+
+    physics = [{"code": "216061", "name": "大学物理A(1)", "credit": 3},
+               {"code": "216062", "name": "大学物理A(2)", "credit": 3},
+               {"code": "216063", "name": "大学物理实验A(1)", "credit": 1}]
+    mapped = resolve_courses(
+        {"courses": ["大学物理一", "大学物理A1"], "exclude": []},
+        physics, set(),
+        {"courses": {"大学物理一": "216061", "大学物理A1": "216061"}, "exclude": {}})
+    assert [i["code"] for i in mapped["items"]] == ["216061"], mapped
+    missing = resolve_courses(
+        {"courses": ["大学物理一"], "exclude": []}, physics, set(),
+        {"courses": {"大学物理一": None}, "exclude": {}})
+    assert missing["unresolved"] == ["大学物理一"], missing
+    excluded = resolve_courses(
+        {"courses": ["大学物理A(1)"], "exclude": ["大物"]}, physics, set(),
+        {"courses": {}, "exclude": {"大物": "216061"}})
+    assert not excluded["items"] and excluded["skipped"], excluded
+    clean = _clean_mapping({"courses": {"x": "216061", "y": "999999", "z": "BAD"},
+                            "exclude": {"w": "216062"}}, physics)
+    assert clean["courses"] == {"x": "216061", "y": "999999", "z": None}, clean
+    assert clean["exclude"] == {"w": "216062"}, clean
+
+    def one_slot(code, name, source):
+        return {"code": code, "name": name, "credit": 2, "source": source,
+                "detail": {"name": name, "credit": 2,
+                           "sections": [{"class_no": code, "capacity": 10, "enrolled": 1,
+                                         "full": False,
+                                         "slots": [{"room": "松1", "periods": [(0, 1)]}]}]}}
+    priority = schedule([one_slot("100001", "点名课", "catalog"),
+                         one_slot("100002", "补足课", "auto")], set(), {})
+    assert [c["code"] for c in priority["courses"]] == ["100001"], priority
+    assert any(f["code"] == "100002" for f in priority["failures"]), priority
+
+    keep_prev = schedule([one_slot("200001", "上一轮", "previous"),
+                          one_slot("200002", "补足", "auto")], set(), {})
+    assert [c["code"] for c in keep_prev["courses"]] == ["200001"], keep_prev
+    three = schedule([one_slot("300001", "点名", "catalog"),
+                      one_slot("300002", "上一轮", "previous"),
+                      one_slot("300003", "补足", "auto")], set(), {})
+    assert [c["code"] for c in three["courses"]] == ["300001"], three
+    assert normalize_constraints({"reset": True})["reset"] is True
+
+    orig_chat = llm.chat_once
+    seen_user = {}
+    def fake_chat(base, key, model, messages, temperature=0.0):
+        seen_user["text"] = messages[1]["content"]
+        return ('{"courses": ["大学物理一"], "exclude": [], "reset": false,'
+                ' "avoid_days": [], "avoid_periods": [], "max_credit": null,'
+                ' "course_count": null, "question": null}')
+    llm.chat_once = fake_chat
+    try:
+        parse_requirements({"base_url": "x", "api_key": "k", "model": "m"},
+                           "选课", None, "大学物理一也加上",
+                           [{"code": "216061", "name": "大学物理A(1)"}])
+        assert "上一轮方案" in seen_user["text"], seen_user
+        assert "216061 大学物理A(1)" in seen_user["text"], seen_user
+    finally:
+        llm.chat_once = orig_chat
 
     yanan = {"class_no": "9", "capacity": 50, "enrolled": 1, "full": False,
              "slots": [{"room": "4教201", "periods": [(0, 5)]}]}

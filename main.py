@@ -1,10 +1,12 @@
 """DHU 抢课助手 —— 单一入口 Qt 应用
 
-Ver3.2.1：
+Ver3.3.5：
   * 三标签：配置 / 选课 / 抢课
   * 配置页：账号信息 + 代理设置 + LLM 配置 + 可选 Server酱通知
   * 选课页：已选课程、课程表、应读未读课程，以及「选课 Agent」
       （自然语言需求 → 自动排课 → 方案预览 → 多轮修正 → 一键选课）
+  * Agent：模型映射课程名、多轮追加、点名+学分混合补足、按学分装箱、永不跨校区
+  * 应读未读：上学期已选未出分的课程标「上学期已选」，Agent 自动跳过
   * 抢课页：循环设置 + 激活模式 + 任务列表 + 实时监控 + 抢课控制
   * 抢课断网自动重试（递增退避，不退出）
   * 无 Flask / 无 SSE / 无 Tkinter / 无控制台模式
@@ -1248,6 +1250,7 @@ def make_timetable_table(entries: list, home: str = "") -> QTableWidget:
                 grid.setdefault((period, day), []).append((course, slot, color))
 
     table = QTableWidget(len(PERIODS), len(WEEKDAYS) + 1)
+    table.setObjectName("timetable")
     table.setHorizontalHeaderLabels(["节次"] + WEEKDAYS)
     table.verticalHeader().setVisible(False)
     table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -1339,6 +1342,61 @@ class TimetableDialog(QDialog):
         self.resize(1280, 880)
 
 
+class PlanTimetableDialog(QDialog):
+    """预选课程表：灰色为当前已选，彩色为本次方案。"""
+
+    def __init__(self, parent=None, selected=None, planned=None,
+                 campus: str = "") -> None:
+        super().__init__(parent)
+        self.setWindowTitle("预选课程表")
+        self.setModal(True)
+        selected = list(selected or [])
+        planned = list(planned or [])
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 16, 16, 14)
+        root.setSpacing(10)
+
+        title = QLabel(f"方案 {len(planned)} 门　｜　灰色为已选 {len(selected)} 门")
+        _big(title, 1.0)
+        root.addWidget(title)
+
+        entries = [(course, "#f1f3f5") for course in selected]
+        entries += [
+            ({"code": item["code"], "name": item.get("name") or item["code"],
+              "slots": (item.get("section") or {}).get("slots") or []},
+             CELL_COLORS[i % len(CELL_COLORS)])
+            for i, item in enumerate(planned)
+        ]
+        root.addWidget(make_timetable_table(entries, campus), 1)
+
+        notes = []
+        cross = [c.get("name", "") for c in planned
+                 if p.is_cross_campus(
+                     p.course_campuses({"slots": (c.get("section") or {}).get("slots") or []}),
+                     campus)]
+        if cross:
+            notes.append("⚠ 跨校区：" + "、".join(cross))
+        full = [c.get("name", "") for c in planned
+                if (c.get("section") or {}).get("full")]
+        if full:
+            notes.append("已满（确认后加入抢课）：" + "、".join(full))
+        root.addWidget(_hint("；".join(notes) if notes
+                             else "灰色为当前已选课程，彩色为本次方案。"))
+
+        bar = QHBoxLayout()
+        bar.addStretch(1)
+        close_btn = QPushButton("关闭")
+        close_btn.setMinimumHeight(34)
+        close_btn.setMinimumWidth(110)
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.clicked.connect(self.accept)
+        bar.addWidget(close_btn)
+        root.addLayout(bar)
+
+        self.resize(1180, 760)
+
+
 class PlanDialog(QDialog):
     """选课方案预览：课表 + 课程清单 + 反馈修正 + 确认选课。"""
 
@@ -1390,6 +1448,12 @@ class PlanDialog(QDialog):
         root.addLayout(feedback_row)
 
         bar = QHBoxLayout()
+        self.preview_btn = QPushButton("预览预选课程")
+        self.preview_btn.setMinimumHeight(36)
+        self.preview_btn.setMinimumWidth(150)
+        self.preview_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.preview_btn.clicked.connect(self._preview_timetable)
+        bar.addWidget(self.preview_btn)
         bar.addStretch(1)
         self.confirm_btn = QPushButton("确认方案")
         self.confirm_btn.setMinimumHeight(36)
@@ -1470,16 +1534,6 @@ class PlanDialog(QDialog):
                 " border-radius: 6px; padding: 8px; color: #3c4043; }")
             self.body.addWidget(note)
 
-        entries = [(course, "#f1f3f5") for course in self._selected]
-        entries += [
-            ({"code": item["code"], "name": item.get("name") or item["code"],
-              "slots": (item.get("section") or {}).get("slots") or []},
-             CELL_COLORS[i % len(CELL_COLORS)])
-            for i, item in enumerate(courses)
-        ]
-
-        if entries:
-            self.body.addWidget(make_timetable_table(entries, self._campus), 1)
         if courses:
             self.body.addWidget(self._detail_table(courses))
 
@@ -1558,6 +1612,7 @@ class PlanDialog(QDialog):
         self.revise_btn.setEnabled(not self._busy)
         self.revise_btn.setText("处理中…" if self._busy else self._revise_text)
         self.confirm_btn.setEnabled(self._can_confirm and not self._busy)
+        self.preview_btn.setEnabled(self._can_confirm and not self._busy)
 
     def _emit_revise(self) -> None:
         if self._busy:
@@ -1572,6 +1627,13 @@ class PlanDialog(QDialog):
         if self._busy or not self._can_confirm:
             return
         self.confirm_requested.emit(dict(self._plan))
+
+    def _preview_timetable(self) -> None:
+        plan = self._plan or {}
+        courses = plan.get("courses") or []
+        if not plan.get("ok") or not courses:
+            return
+        PlanTimetableDialog(self, self._selected, courses, self._campus).exec()
 
 
 class PendingCoursesDialog(QDialog):
@@ -1589,6 +1651,7 @@ class PendingCoursesDialog(QDialog):
         self._campus = campus
         self._grab_adder = grab_adder
         self._selected_codes = {str(x) for x in (selected_codes or [])}
+        self._previous_codes = {str(x) for x in (pending.get("previous_codes") or [])}
         self._fetcher = fetcher
         self._submitter = submitter
         self._term_id = pending.get("term_id")
@@ -1622,7 +1685,8 @@ class PendingCoursesDialog(QDialog):
         root.addWidget(title)
         root.addWidget(_hint("提示：双击任意课程，查看该课程本学期的开课情况（所有教学班与上课时间）。"
                              "首次打开会在后台检查本学期开课情况（约几十秒），"
-                             "不开课的课程会以浅红底色标出。"))
+                             "不开课的课程会以浅红底色标出；"
+                             "上学期已选但未出分的课程会标为「上学期已选」。"))
         self.scan_label = _hint("")
         root.addWidget(self.scan_label)
 
@@ -1663,11 +1727,16 @@ class PendingCoursesDialog(QDialog):
             else:
                 code = str(obj.get("code", ""))
                 is_selected = code in self._selected_codes
+                is_previous = code in self._previous_codes
                 cached = self._cache_get(code)
                 if is_selected:
                     status = "已选"
                     status_color = None
                     row_bg = "#fff3b0"
+                elif is_previous:
+                    status = "上学期已选"
+                    status_color = STATUS_COLORS["idle"]
+                    row_bg = "#e8f0fe"
                 elif cached is None:
                     can_check = can_scan and bool(code)
                     status = "查询中…" if can_check else ""
@@ -1711,7 +1780,8 @@ class PendingCoursesDialog(QDialog):
                 self._row_courses[r] = obj
                 self._row_items[code] = items
                 self._status_items[code] = items[4]
-                if code and not is_selected and cached is None and can_scan:
+                if (code and not is_selected and not is_previous
+                        and cached is None and can_scan):
                     self._scan_codes.append(code)
 
         table.setColumnWidth(0, 110)
@@ -2101,7 +2171,7 @@ class AgentRunner(QObject):
     def __init__(self, llm_cfg: dict, request: str, previous: dict | None,
                  feedback: str, fetcher, catalog: list, groups: list,
                  selected_codes: set, occupied: set,
-                 home_campus: str = "") -> None:
+                 home_campus: str = "", previous_plan: list | None = None) -> None:
         super().__init__()
         self.llm_cfg = llm_cfg
         self.request = request
@@ -2113,26 +2183,94 @@ class AgentRunner(QObject):
         self.selected_codes = selected_codes
         self.occupied = occupied
         self.home_campus = home_campus
+        self.previous_plan = list(previous_plan or [])
 
     def run(self) -> None:
         try:
             constraints = agent.parse_requirements(
-                self.llm_cfg, self.request, self.previous, self.feedback)
+                self.llm_cfg, self.request, self.previous, self.feedback,
+                self.previous_plan)
+            # 防串轮：有学分/门数目标时，本轮消息没提到的上一轮点名课不参与
+            turn_text = str(self.feedback or self.request or "")
+            if ((constraints.get("max_credit") or constraints.get("course_count"))
+                    and constraints.get("courses")):
+                stale = {str(t) for t in (self.previous or {}).get("courses") or []}
+                constraints["courses"] = [
+                    t for t in constraints["courses"]
+                    if str(t) not in stale or agent._mentioned(str(t), turn_text)]
+            try:
+                mapping = agent.map_courses(
+                    self.llm_cfg, constraints, self.catalog)
+            except Exception:
+                mapping = {}
             resolved = agent.resolve_courses(
-                constraints, self.catalog, self.selected_codes)
-            items = resolved["items"]
-            auto = False
+                constraints, self.catalog, self.selected_codes, mapping)
+            items = list(resolved["items"])
+            named = bool(constraints.get("courses"))
             credit_goal = constraints.get("max_credit")
             count_goal = constraints.get("course_count")
-            if not items and (credit_goal or count_goal):
-                items = agent.auto_fill(self.groups, credit_goal,
-                                        self.selected_codes, count_goal)
+            auto = bool(credit_goal or count_goal)
+            if named and not items and not resolved["unresolved"]:
+                named = False
+            constraints["exclude_codes"] = resolved.get("exclude_codes") or []
+            previous = list(self.previous_plan or [])
+            keep_previous = bool(previous) and not constraints.get("reset")
+            previous_codes = {str(c.get("code")) for c in previous if c.get("code")}
+            named_codes = {str(i["code"]) for i in items}
+            prev_only = ([c for c in previous
+                          if str(c.get("code")) not in named_codes
+                          and not agent._is_excluded(
+                              {"code": c.get("code"),
+                               "name": c.get("name") or ""},
+                              constraints.get("exclude"),
+                              constraints["exclude_codes"])]
+                         if keep_previous else [])
+            prev_credits = round(sum(float(c.get("credit") or 0) for c in prev_only), 2)
+            base_credits = round(
+                sum(float(i.get("credit") or 0) for i in items) + prev_credits, 2)
+            base_count = len(items) + len(prev_only)
+
+            if auto and (items or not named):
+                budget = (round(float(credit_goal) - base_credits, 2)
+                          if credit_goal else None)
+                need = (int(count_goal) - base_count if count_goal else None)
+                if (budget is None or budget > 0
+                        or (need is not None and need > 0)):
+                    more = agent.auto_fill(
+                        self.groups, budget if (budget or 0) > 0 else None,
+                        set(self.selected_codes) | previous_codes | named_codes,
+                        need, constraints.get("exclude"),
+                        constraints["exclude_codes"])
+                    if more:
+                        items = items + more
+                        resolved["items"] = items
+
+            if keep_previous:
+                known = {str(i["code"]) for i in items}
+                for course in previous:
+                    code = str(course.get("code") or "")
+                    if not code or code in known:
+                        continue
+                    if agent._is_excluded(
+                            {"code": code, "name": course.get("name") or ""},
+                            constraints.get("exclude"),
+                            constraints["exclude_codes"]):
+                        continue
+                    items.append({"code": code,
+                                  "name": course.get("name") or code,
+                                  "credit": course.get("credit"),
+                                  "source": "previous"})
+                    known.add(code)
                 resolved["items"] = items
-                auto = True
+
             if not items:
                 hint = "、".join(resolved["unresolved"])
                 question = constraints.get("question")
-                if question:
+                if named:
+                    message = (f"没找到你点名的课程：{hint or '（空）'}。"
+                               "请换成更准确的名称或 6 位课程代码；"
+                               "也可以直接说「按必修随便选」，我按缺口补足。")
+                elif question:
                     message = question
                     if hint:
                         message += f"（未识别：{hint}）"
@@ -2153,6 +2291,7 @@ class AgentRunner(QObject):
                                   self.home_campus)
             if auto:
                 plan, prepared = self._top_up(plan, prepared, constraints)
+            plan["aliases"] = self._aliases(mapping)
             plan["explanation"] = agent.explain(
                 constraints, plan, auto,
                 resolved["unresolved"], resolved["skipped"])
@@ -2167,6 +2306,17 @@ class AgentRunner(QObject):
         except Exception as exc:
             self.finished.emit({"ok": False, "error": str(exc)})
 
+    def _aliases(self, mapping: dict) -> dict:
+        """把「模型识别出的别名 → 课程名」整理出来，供方案说明展示。"""
+        result = {}
+        by_code = {str(c.get("code")): str(c.get("name") or "")
+                   for c in self.catalog or []}
+        for token, code in ((mapping or {}).get("courses") or {}).items():
+            name = by_code.get(str(code)) if code else ""
+            if name:
+                result[token] = name
+        return result
+
     @staticmethod
     def _prepare(items: list, details: dict, failed: dict) -> list:
         prepared = []
@@ -2180,11 +2330,12 @@ class AgentRunner(QObject):
         return prepared
 
     def _top_up(self, plan: dict, prepared: list, constraints: dict):
-        """补足时，抓取失败/排不下的课程自动换下一门补位（最多两轮）。"""
+        """补足时不断换下一批课，直到达标、没有更多课，或达到尝试上限。"""
         credit_goal = constraints.get("max_credit")
         count_goal = constraints.get("course_count")
         tried = {item["code"] for item in prepared}
-        for _ in range(2):
+        attempts = 0
+        for _ in range(12):
             budget = (round(float(credit_goal) - float(plan.get("credits") or 0), 2)
                       if credit_goal else None)
             need = (int(count_goal) - len(plan.get("courses") or [])
@@ -2195,15 +2346,21 @@ class AgentRunner(QObject):
                 break
             if budget is None and need is None:
                 break
+            if attempts >= 80:
+                break
             more = agent.auto_fill(self.groups, budget,
-                                   set(self.selected_codes) | tried, need)
+                                   set(self.selected_codes) | tried, need,
+                                   constraints.get("exclude"),
+                                   constraints.get("exclude_codes"))
             if not more:
                 break
+            attempts += len(more)
             tried.update(item["code"] for item in more)
             details, failed = agent.fetch_details(
                 [item["code"] for item in more], self.fetcher)
             prepared = prepared + self._prepare(more, details, failed)
-            plan = agent.schedule(prepared, self.occupied, constraints)
+            plan = agent.schedule(prepared, self.occupied, constraints,
+                                  self.home_campus)
         return plan, prepared
 
 
@@ -2380,7 +2537,7 @@ class Worker(threading.Thread):
             state.push_log("error", f"获取应读未读课程失败：{exc}")
             state.update(pending={"status": "error", "error": f"{type(exc).__name__}: {exc}"})
         else:
-            pending = p.parse_pending_courses(ts_data)
+            pending = p.parse_pending_courses(ts_data, TERM_BY_ID.get(term_id, ""))
             pending["status"] = "ok"
             pending["term_id"] = term_id
             pending["semester_label"] = semester_label(semester)
@@ -2533,6 +2690,7 @@ class MainWindow(QMainWindow):
         self._detail_cache: dict = {}
         self._agent_request = ""
         self._agent_previous: dict | None = None
+        self._agent_previous_plan: list = []
         self._plan: dict | None = None
         self._plan_dialog: PlanDialog | None = None
         self._agent_running = False
@@ -2799,6 +2957,7 @@ class MainWindow(QMainWindow):
                 catalog.append(dict(course, category=group.get("category", "")))
         selected_courses = selected.get("courses") or []
         codes = {str(c.get("code")) for c in selected_courses}
+        codes |= {str(c) for c in pending.get("previous_codes") or []}
         occupied = agent.occupied_from_selected(selected_courses)
         return catalog, pending.get("groups") or [], codes, occupied
 
@@ -2826,6 +2985,7 @@ class MainWindow(QMainWindow):
         if not feedback:
             if request != self._agent_request:
                 self._agent_previous = None
+                self._agent_previous_plan = []
             self._agent_request = request
 
         dialog = self._ensure_plan_dialog()
@@ -2840,7 +3000,8 @@ class MainWindow(QMainWindow):
                              self._agent_previous, feedback,
                              self._fetch_course_detail, catalog, groups,
                              selected_codes, occupied,
-                             self.config_page.campus_value())
+                             self.config_page.campus_value(),
+                             self._agent_previous_plan)
         runner.finished.connect(self._on_agent_done)
         threading.Thread(target=runner.run, daemon=True).start()
 
@@ -2853,12 +3014,27 @@ class MainWindow(QMainWindow):
         if plan.get("ok"):
             self._plan = plan
             self._agent_previous = plan.get("constraints")
-            summary = (f"方案：{len(plan.get('courses') or [])} 门 / "
+            courses = plan.get("courses") or []
+            previous = list(self._agent_previous_plan or [])
+            prev_codes = {str(c.get("code")) for c in previous}
+            now_codes = {str(c.get("code")) for c in courses}
+            summary = (f"方案：{len(courses)} 门 / "
                        f"{plan.get('credits', 0)} 学分")
             gap = next((line for line in str(plan.get("explanation") or "").splitlines()
                         if line.startswith("未达成：")), "")
             if gap:
                 summary += "；" + gap
+            added = [c.get("name") or c.get("code") for c in courses
+                     if str(c.get("code")) not in prev_codes]
+            removed = [c.get("name") or c.get("code") for c in previous
+                       if str(c.get("code")) not in now_codes]
+            if added:
+                summary += "；新增 " + "、".join(added)
+            if removed:
+                summary += "；去掉 " + "、".join(removed)
+            self._agent_previous_plan = [
+                {"code": c.get("code"), "name": c.get("name"),
+                 "credit": c.get("credit")} for c in courses]
             dialog.add_message("agent", summary)
         else:
             self._plan = None
