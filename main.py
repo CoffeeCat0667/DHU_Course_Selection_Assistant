@@ -1,6 +1,6 @@
 """DHU 抢课助手 —— 单一入口 Qt 应用
 
-Ver3.3.5：
+Ver3.3.6：
   * 三标签：配置 / 选课 / 抢课
   * 配置页：账号信息 + 代理设置 + LLM 配置 + 可选 Server酱通知
   * 选课页：已选课程、课程表、应读未读课程，以及「选课 Agent」
@@ -9,6 +9,7 @@ Ver3.3.5：
   * 应读未读：上学期已选未出分的课程标「上学期已选」，Agent 自动跳过
   * 抢课页：循环设置 + 激活模式 + 任务列表 + 实时监控 + 抢课控制
   * 抢课断网自动重试（递增退避，不退出）
+  * 打包版：内置 selenium 全部子模块与 selenium-manager，自动下载 EdgeDriver
   * 无 Flask / 无 SSE / 无 Tkinter / 无控制台模式
 
 运行：python main.py
@@ -25,7 +26,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QPalette
+from PySide6.QtGui import QColor, QFont, QIcon, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -64,7 +65,17 @@ from auth import login
 from loader import load_config
 from strategies import RestartRequired, run_task
 
-CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+CONFIG_PATH = os.path.join(
+    os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
+    else os.path.dirname(os.path.abspath(__file__)),
+    "config.json")
+
+
+def resource_path(*parts: str) -> str:
+    """打包后从 PyInstaller 解包目录取资源，源码运行时从项目目录取。"""
+    base = getattr(sys, "_MEIPASS", None) or os.path.dirname(
+        os.path.abspath(__file__))
+    return os.path.join(base, *parts)
 
 MAX_RELOGIN_ATTEMPTS = 5
 
@@ -3262,6 +3273,7 @@ class MainWindow(QMainWindow):
 def main() -> None:
     app = QApplication(sys.argv)
     app.setApplicationName("DHU 抢课助手")
+    app.setWindowIcon(QIcon(resource_path("icon", "icon.png")))
     apply_theme(app)
     window = MainWindow()
     window.show()

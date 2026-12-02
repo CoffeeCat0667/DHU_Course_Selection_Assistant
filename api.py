@@ -1,10 +1,17 @@
+import os
 import ssl
+import sys
+
 import requests
 from requests.adapters import HTTPAdapter
 from datetime import datetime
 
 PROXIES = None
 WEBPROXY_HOST = "webproxy.dhu.edu.cn"
+LOG_PATH = os.path.join(
+    os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
+    else os.path.dirname(os.path.abspath(__file__)),
+    "log.txt")
 
 
 class NetworkDown(Exception):
@@ -40,7 +47,7 @@ def _http_post(url: str, headers: dict | None = None, data=None, session=None):
 
 
 def _log(url: str, raw: str):
-    with open('log.txt', 'a', encoding='utf-8') as f:
+    with open(LOG_PATH, 'a', encoding='utf-8') as f:
         f.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {url}\n{raw}\n\n")
 
 
