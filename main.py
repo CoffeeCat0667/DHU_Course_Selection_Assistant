@@ -1,6 +1,6 @@
 """DHU 抢课助手 —— 单一入口 Qt 应用
 
-Ver3.3.6：
+Ver3.3.7：
   * 三标签：配置 / 选课 / 抢课
   * 配置页：账号信息 + 代理设置 + LLM 配置 + 可选 Server酱通知
   * 选课页：已选课程、课程表、应读未读课程，以及「选课 Agent」
@@ -10,6 +10,7 @@ Ver3.3.6：
   * 抢课页：循环设置 + 激活模式 + 任务列表 + 实时监控 + 抢课控制
   * 抢课断网自动重试（递增退避，不退出）
   * 打包版：内置 selenium 全部子模块与 selenium-manager，自动下载 EdgeDriver
+  * 登录：全新 Edge 临时配置 + 无头失败自动改有头 + edgedriver.log 诊断
   * 无 Flask / 无 SSE / 无 Tkinter / 无控制台模式
 
 运行：python main.py

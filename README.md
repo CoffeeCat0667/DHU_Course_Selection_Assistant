@@ -5,7 +5,7 @@
 [![Issues](https://img.shields.io/github/issues/CoffeeCat0667/DHU_Course_Selection_Assistant?style=flat-square&label=Issues)](https://github.com/CoffeeCat0667/DHU_Course_Selection_Assistant/issues)
 [![Repo Size](https://img.shields.io/github/repo-size/CoffeeCat0667/DHU_Course_Selection_Assistant?style=flat-square&label=Size)](https://github.com/CoffeeCat0667/DHU_Course_Selection_Assistant)
 
-[![Version](https://img.shields.io/badge/Version-3.3.6-blue?style=flat-square)](https://github.com/CoffeeCat0667/DHU_Course_Selection_Assistant)
+[![Version](https://img.shields.io/badge/Version-3.3.7-blue?style=flat-square)](https://github.com/CoffeeCat0667/DHU_Course_Selection_Assistant)
 [![Python](https://img.shields.io/badge/Python-3.14-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?style=flat-square&logo=windows&logoColor=white)](https://www.microsoft.com/windows)
 [![PySide6](https://img.shields.io/badge/GUI-PySide6%206-41CD52?style=flat-square&logo=qt&logoColor=white)](https://doc.qt.io/qtforpython/)
@@ -13,7 +13,7 @@
 
 东华大学（DHU）选课系统的 Windows 桌面辅助工具。
 
-当前版本 **Ver3.3.6** —— 单进程 PySide6 桌面应用，不需要 Web 面板，也不需要 Tkinter 配置器。
+当前版本 **Ver3.3.7** —— 单进程 PySide6 桌面应用，不需要 Web 面板，也不需要 Tkinter 配置器。
 
 ---
 
@@ -180,6 +180,13 @@ config.json     本地配置文件
 ---
 
 ## 更新日志
+
+### Ver3.3.7
+
+- 登录更稳：每次登录使用**全新的 Edge 临时配置目录**，关闭崩溃上报，避免残留配置导致 Edge 起不来
+- 无头模式启动失败时自动改用**有头模式**兜底一次（仍失败才报错）
+- 同目录新增 `edgedriver.log`：Edge/msedgedriver 的启动日志，登录失败时用它定位问题
+- 打包版仍内置 selenium-manager，本机没有 EdgeDriver 时自动下载
 
 ### Ver3.3.6
 
