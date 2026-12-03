@@ -1,12 +1,13 @@
 """DHU 抢课助手 —— 单一入口 Qt 应用
 
-Ver3.3.7：
+Ver3.4.0：
   * 三标签：配置 / 选课 / 抢课
   * 配置页：账号信息 + 代理设置 + LLM 配置 + 可选 Server酱通知
   * 选课页：已选课程、课程表、应读未读课程，以及「选课 Agent」
       （自然语言需求 → 自动排课 → 方案预览 → 多轮修正 → 一键选课）
   * Agent：模型映射课程名、多轮追加、点名+学分混合补足、按学分装箱、永不跨校区
   * 应读未读：上学期已选未出分的课程标「上学期已选」，Agent 自动跳过
+  * 本学期开课情况：右侧内嵌课程表预览，选中教学班即预览（支持键盘）
   * 抢课页：循环设置 + 激活模式 + 任务列表 + 实时监控 + 抢课控制
   * 抢课断网自动重试（递增退避，不退出）
   * 打包版：内置 selenium 全部子模块与 selenium-manager，自动下载 EdgeDriver
@@ -26,8 +27,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QIcon, QPalette
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QIcon, QPalette, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -52,6 +53,7 @@ from PySide6.QtWidgets import (
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
+    QStyledItemDelegate,
     QVBoxLayout,
     QWidget,
 )
@@ -1250,10 +1252,40 @@ class CoursePage(QWidget):
 # =============================================================================
 # 课程表网格：13 节 × 7 天（当前课程表 / 方案预览共用）
 # =============================================================================
-def make_timetable_table(entries: list, home: str = "") -> QTableWidget:
-    """entries: [(course, color)]；course = {code, name, slots:[{weeks,room,periods}]}
+class _TimetableBorderDelegate(QStyledItemDelegate):
+    """给预览格画蓝框、冲突格画红框，不改变原有背景和文字。"""
+
+    def __init__(self, conflict_cells=None, preview_cells=None, parent=None) -> None:
+        super().__init__(parent)
+        self._conflict = set(conflict_cells or [])
+        self._preview = set(preview_cells or [])
+
+    def paint(self, painter, option, index) -> None:
+        super().paint(painter, option, index)
+        cell = (index.row(), index.column())
+        if cell in self._conflict:
+            color, width = "#d92d20", 2
+        elif cell in self._preview:
+            color, width = "#1d4ed8", 2
+        else:
+            return
+        painter.save()
+        pen = QPen(QColor(color))
+        pen.setWidth(width)
+        painter.setPen(pen)
+        painter.drawRect(option.rect.adjusted(1, 1, -2, -2))
+        painter.restore()
+
+
+def make_timetable_table(entries: list, home: str = "",
+                         conflict_cells=None, preview_cells=None,
+                         column_width: int = 152,
+                         stretch_columns: bool = False,
+                         compact: bool = False) -> QTableWidget:
+    """entries: [(course, color)]；course = {code, name, teacher, slots:[{weeks,room,periods}]}
 
     home 为当前校区；跨校区课程会在格子里标出对方校区。
+    conflict_cells / preview_cells: 需要画红框 / 蓝框的 (row, col) 集合。
     """
     grid: dict = {}
     for course, color in entries:
@@ -1273,20 +1305,26 @@ def make_timetable_table(entries: list, home: str = "") -> QTableWidget:
     cell_font = QFont(table.font())
     cell_size = cell_font.pointSizeF()
     if cell_size > 0:
-        cell_font.setPointSizeF(max(8.0, cell_size - 0.5))
+        cell_font.setPointSizeF(
+            max(7.0, cell_size - 2.0) if compact
+            else max(8.0, cell_size - 0.5))
     table.setFont(cell_font)
+    table.horizontalHeader().setFont(cell_font)
 
     for r, (name, span) in enumerate(PERIODS):
         item = QTableWidgetItem(f"{name}\n{span}")
         item.setFlags(Qt.ItemFlag.ItemIsEnabled)
         item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         table.setItem(r, 0, item)
-        table.setRowHeight(r, 66)
+        table.setRowHeight(r, 40 if compact else 66)
 
     for (period, day), cells in grid.items():
         blocks = []
         for course, slot, _color in cells:
             lines = [course.get("name") or course.get("code", "")]
+            teacher = str(course.get("teacher") or "")
+            if teacher:
+                lines.append(teacher)
             if p.is_cross_campus(p.course_campuses(course), home):
                 other = (p.CAMPUS_YANAN if home == p.CAMPUS_SONGJIANG
                          else p.CAMPUS_SONGJIANG)
@@ -1303,9 +1341,37 @@ def make_timetable_table(entries: list, home: str = "") -> QTableWidget:
             item.setBackground(QColor(color))
         table.setItem(period - 1, day + 1, item)
 
-    table.setColumnWidth(0, 110)
-    for col in range(1, len(WEEKDAYS) + 1):
-        table.setColumnWidth(col, 152)
+    # 同一格叠加多门课时，把行高撑开，避免后面的预览块被裁掉
+    row_blocks: dict = {}
+    for (period, _day), cells in grid.items():
+        row_blocks[period] = max(row_blocks.get(period, 0), len(cells))
+    unit = 42 if compact else 104
+    for r in range(len(PERIODS)):
+        if compact:
+            table.setRowHeight(
+                r, 40 + 20 * max(0, row_blocks.get(r + 1, 1) - 1))
+        else:
+            table.setRowHeight(
+                r, max(66, unit * max(1, row_blocks.get(r + 1, 0))))
+    table._row_blocks = row_blocks
+
+    table.setColumnWidth(0, max(64, column_width - 42) if compact
+                         else max(78, column_width - 42))
+    if stretch_columns:
+        for col in range(1, len(WEEKDAYS) + 1):
+            table.horizontalHeader().setSectionResizeMode(
+                col, QHeaderView.ResizeMode.Stretch)
+    else:
+        for col in range(1, len(WEEKDAYS) + 1):
+            table.setColumnWidth(col, column_width)
+    if compact:
+        # 行高按内容设定；面板拉伸时由 PreviewTimetablePanel 均摊剩余高度
+        table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        table.verticalHeader().setMinimumSectionSize(34)
+
+    if conflict_cells or preview_cells:
+        table.setItemDelegate(
+            _TimetableBorderDelegate(conflict_cells, preview_cells, table))
     return table
 
 
@@ -1354,6 +1420,175 @@ class TimetableDialog(QDialog):
         self.resize(1280, 880)
 
 
+class PreviewTimetablePanel(QWidget):
+    """当前已选课程表 + 单击教学班的预览；冲突格子画红框。"""
+
+    def __init__(self, parent=None, selected: dict | None = None,
+                 campus: str = "") -> None:
+        super().__init__(parent)
+        self._selected = list((selected or {}).get("courses") or [])
+        self._campus = campus
+        self._table = None
+        self._fitting = False
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(8)
+
+        self._title = QLabel(f"当前已选 {len(self._selected)} 门")
+        _big(self._title, 0.95)
+        root.addWidget(self._title)
+
+        self._table_box = QVBoxLayout()
+        self._table_box.setContentsMargins(0, 0, 0, 0)
+        root.addLayout(self._table_box, 1)
+
+        self._info = _hint("单击左侧「本学期开课情况」中的教学班即可预览")
+        root.addWidget(self._info)
+
+        self._conflicts = QLabel("")
+        self._conflicts.setWordWrap(True)
+        _set_color(self._conflicts, "#c42b1c")
+        self._conflicts.hide()
+        root.addWidget(self._conflicts)
+
+        self._render(None, None)
+        self.setMinimumWidth(780)
+        self.setMinimumHeight(560)
+
+    def preview(self, course: dict, cls: dict) -> None:
+        self._render(course, cls)
+
+    def _render(self, course, cls) -> None:
+        if self._table is not None:
+            self._table.setParent(None)
+            self._table.deleteLater()
+            self._table = None
+
+        entries = [(item, CELL_COLORS[i % len(CELL_COLORS)])
+                   for i, item in enumerate(self._selected)]
+        conflict_cells: set = set()
+        preview_cells: set = set()
+        conflict_lines: list = []
+        seen_conflicts: set = set()
+        if course and cls:
+            slots = []
+            for slot in cls.get("slots") or []:
+                periods = slot.get("periods") or p.parse_class_time(
+                    str(slot.get("time") or ""))
+                slots.append({**slot, "periods": periods})
+            preview = {
+                "code": course.get("code", ""),
+                "name": course.get("name", ""),
+                "teacher": str(cls.get("teacher") or ""),
+                "slots": slots,
+            }
+            entries.append((preview, "#dbeafe"))
+            for slot in preview["slots"]:
+                for day, period in slot.get("periods") or []:
+                    preview_cells.add((period - 1, day + 1))
+                    for chosen in self._selected:
+                        for other in chosen.get("slots") or []:
+                            if (day, period) not in (other.get("periods") or []):
+                                continue
+                            if not p.weeks_overlap(slot.get("weeks"), other.get("weeks")):
+                                continue
+                            conflict_cells.add((period - 1, day + 1))
+                            key = (chosen.get("code"), other.get("time"),
+                                   other.get("weeks"), other.get("room"))
+                            if key in seen_conflicts:
+                                continue
+                            seen_conflicts.add(key)
+                            conflict_lines.append(
+                                self._conflict_line(chosen, other, day, period))
+            self._title.setText(
+                f"预览：{preview['name']}（{preview['code']}）　｜　"
+                f"当前已选 {len(self._selected)} 门")
+            bits = [f"教学班 {cls.get('class_no', '')}",
+                    f"教师 {cls.get('teacher') or '—'}"]
+            if p.class_is_full(cls):
+                bits.append("已满")
+            rooms = [s.get("room") for s in preview["slots"]]
+            camps = {c for c in (p.room_campus(r) for r in rooms) if c}
+            if p.is_cross_campus(camps, self._campus):
+                bits.append("⚠ 跨校区")
+            self._info.setText("　｜　".join(bits) + "（单击其他教学班切换预览）")
+            unique = list(dict.fromkeys(conflict_lines))
+            if unique:
+                _set_color(self._conflicts, "#c42b1c")
+                self._conflicts.setText("时间冲突：" + "；".join(unique))
+                self._conflicts.show()
+            else:
+                _set_color(self._conflicts, "#0f7b0f")
+                self._conflicts.setText("无时间冲突")
+                self._conflicts.show()
+        else:
+            self._title.setText(f"当前已选 {len(self._selected)} 门")
+            self._info.setText("单击左侧「本学期开课情况」中的教学班即可预览")
+            self._conflicts.hide()
+
+        table = make_timetable_table(entries, self._campus,
+                                     conflict_cells, preview_cells,
+                                     column_width=104, stretch_columns=True,
+                                     compact=True)
+        self._table_box.addWidget(table, 1)
+        self._table = table
+        table.viewport().installEventFilter(self)
+        self._table_box.update()
+        self._fit_rows()
+        QTimer.singleShot(0, self._fit_rows)
+
+    def eventFilter(self, obj, event) -> bool:
+        if (self._table is not None and obj is self._table.viewport()
+                and event.type() == QEvent.Type.Resize):
+            self._fit_rows()
+        return super().eventFilter(obj, event)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._fit_rows()
+
+    def _fit_rows(self) -> None:
+        """把表格剩余高度均摊到 13 行，撑满面板、不留下空白。"""
+        table = self._table
+        if table is None or table.viewport().height() <= 0 or self._fitting:
+            return
+        self._fitting = True
+        try:
+            rows = table.rowCount()
+            blocks = getattr(table, "_row_blocks", {}) or {}
+            base = [40 + 20 * max(0, blocks.get(r + 1, 1) - 1)
+                    for r in range(rows)]
+            available = table.viewport().height()
+            if available <= sum(base):
+                heights = base
+            else:
+                weights = [1.0 + 0.5 * max(0, blocks.get(r + 1, 1) - 1)
+                           for r in range(rows)]
+                total_weight = sum(weights) or 1.0
+                extra = available - sum(base)
+                heights = [int(b + extra * w / total_weight)
+                           for b, w in zip(base, weights)]
+                heights[-1] += available - sum(heights)
+            for row, height in enumerate(heights):
+                table.setRowHeight(row, max(34, height))
+        finally:
+            self._fitting = False
+
+    @staticmethod
+    def _conflict_line(course: dict, slot: dict, day: int, period: int) -> str:
+        when = str(slot.get("time") or "") or f"{WEEKDAYS[day]} {period}节"
+        parts = [when]
+        if slot.get("weeks"):
+            parts.append(str(slot["weeks"]))
+        if slot.get("room"):
+            parts.append(str(slot["room"]))
+        teacher = str(course.get("teacher") or "")
+        if teacher:
+            parts.append(teacher)
+        return f"《{course.get('name') or course.get('code', '')}》" + " ".join(parts)
+
+
 class PlanTimetableDialog(QDialog):
     """预选课程表：灰色为当前已选，彩色为本次方案。"""
 
@@ -1376,6 +1611,7 @@ class PlanTimetableDialog(QDialog):
         entries = [(course, "#f1f3f5") for course in selected]
         entries += [
             ({"code": item["code"], "name": item.get("name") or item["code"],
+              "teacher": (item.get("section") or {}).get("teacher", ""),
               "slots": (item.get("section") or {}).get("slots") or []},
              CELL_COLORS[i % len(CELL_COLORS)])
             for i, item in enumerate(planned)
@@ -1654,7 +1890,8 @@ class PendingCoursesDialog(QDialog):
     def __init__(self, parent=None, pending: dict | None = None,
                  selected_codes=None, fetcher=None, submitter=None,
                  offer_cache: dict | None = None,
-                 offer_lock=None, campus: str = "", grab_adder=None) -> None:
+                 offer_lock=None, campus: str = "", grab_adder=None,
+                 selected=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("应读未读课程")
         self.setModal(True)
@@ -1663,6 +1900,7 @@ class PendingCoursesDialog(QDialog):
         self._campus = campus
         self._grab_adder = grab_adder
         self._selected_codes = {str(x) for x in (selected_codes or [])}
+        self._selected = selected or {}
         self._previous_codes = {str(x) for x in (pending.get("previous_codes") or [])}
         self._fetcher = fetcher
         self._submitter = submitter
@@ -1943,7 +2181,8 @@ class PendingCoursesDialog(QDialog):
                 QApplication.restoreOverrideCursor()
             self._on_offer_ready(code, "closed" if not classes else "offered", classes)
         CourseClassesDialog(self, course, classes, self._semester_label,
-                            self._submitter, grab_adder=self._grab_adder).exec()
+                            self._submitter, grab_adder=self._grab_adder,
+                            selected=self._selected, campus=self._campus).exec()
 
 
 class GrabModeDialog(QDialog):
@@ -1990,13 +2229,17 @@ class CourseClassesDialog(QDialog):
 
     def __init__(self, parent=None, course: dict | None = None,
                  classes: list | None = None, semester: str = "",
-                 submitter=None, grab_adder=None) -> None:
+                 submitter=None, grab_adder=None, selected=None,
+                 campus: str = "") -> None:
         super().__init__(parent)
         course = course or {}
         classes = classes or []
         self._course = course
         self._submitter = submitter
         self._grab_adder = grab_adder
+        self._selected = selected or {}
+        self._campus = campus
+        self._preview = None
         self._row_classes: dict = {}
         self.setWindowTitle("本学期开课情况")
         self.setModal(True)
@@ -2012,12 +2255,17 @@ class CourseClassesDialog(QDialog):
         root.addWidget(_hint(f"计划学期：{course.get('plan', '—')}"
                              + (f"　｜　{semester}" if semester else "")))
 
+        content = QHBoxLayout()
+        content.setSpacing(12)
+        left = QVBoxLayout()
+        left.setSpacing(8)
+
         if not classes:
             msg = QLabel("无 —— 本学期不开课")
             msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
             _big(msg, 3.0)
             _set_color(msg, "#c42b1c")
-            root.addWidget(msg, 1)
+            left.addWidget(msg, 1)
         else:
             columns = ["教学班代码", "序号", "校区", "任课教师",
                        "已录/名额", "上课周次", "上课时间", "上课地点"]
@@ -2025,7 +2273,7 @@ class CourseClassesDialog(QDialog):
             table.setHorizontalHeaderLabels(columns)
             table.verticalHeader().setVisible(False)
             table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-            table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+            table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
             table.setShowGrid(False)
             table.setAlternatingRowColors(True)
             table.horizontalHeader().setHighlightSections(False)
@@ -2059,11 +2307,18 @@ class CourseClassesDialog(QDialog):
                 table.setColumnWidth(i, width)
             table.horizontalHeader().setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
             table.itemDoubleClicked.connect(self._on_double_click)
-            table.setToolTip("双击教学班发送选课请求；已满的教学班会改为加入抢课")
-            root.addWidget(table, 1)
-            root.addWidget(_hint(
-                f"共 {len(classes)} 个教学班。双击未满的教学班直接选课；"
+            table.currentCellChanged.connect(self._on_current_changed)
+            table.setToolTip("选中教学班即在右侧课程表预览（支持键盘上下键）；双击发送选课请求（已满则转抢课）")
+            left.addWidget(table, 1)
+            left.addWidget(_hint(
+                f"共 {len(classes)} 个教学班。选中教学班即在右侧课程表预览"
+                "（单击或键盘上下键，冲突格子红框）；双击未满的教学班直接选课；"
                 "双击已满的教学班则不提交，改为选择抢课方式并加入抢课任务。"))
+
+        self._preview = PreviewTimetablePanel(self, self._selected, self._campus)
+        content.addLayout(left, 3)
+        content.addWidget(self._preview, 2)
+        root.addLayout(content, 1)
 
         bar = QHBoxLayout()
         bar.addStretch(1)
@@ -2075,7 +2330,20 @@ class CourseClassesDialog(QDialog):
         bar.addWidget(close_btn)
         root.addLayout(bar)
 
-        self.resize(1000, 640)
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            area = screen.availableGeometry()
+            self.resize(min(1720, max(1200, area.width() - 60)),
+                        min(900, max(700, area.height() - 60)))
+        else:
+            self.resize(1720, 900)
+
+    def _on_current_changed(self, row: int, column: int,
+                            previous_row: int, previous_column: int) -> None:
+        cls = self._row_classes.get(row)
+        if not cls:
+            return
+        self._preview.preview(self._course, cls)
 
     def _ask_grab(self, cls: dict) -> None:
         """已满教学班：不提交选课，改为选择抢课方式并加入抢课任务。"""
@@ -2872,7 +3140,8 @@ class MainWindow(QMainWindow):
                              offer_cache=self._offer_cache,
                              offer_lock=self._offer_lock,
                              campus=self.config_page.campus_value(),
-                             grab_adder=self._add_grab_task).exec()
+                             grab_adder=self._add_grab_task,
+                             selected=selected).exec()
 
     def _clear_offer_cache(self) -> None:
         with self._offer_lock:

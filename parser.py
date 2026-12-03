@@ -142,6 +142,47 @@ def format_weeks(text: str) -> str:
     return value
 
 
+def week_numbers(text: str) -> set[int]:
+    """'第1-16周' / '1-8,10-16周' / '1-16周(单)' -> 周次集合；无法解析返回空集。"""
+    raw = str(text or "")
+    if not raw.strip():
+        return set()
+    odd = "单" in raw
+    even = "双" in raw
+    cleaned = re.sub(r"[^0-9,\-，；;]", "", raw)
+    cleaned = cleaned.replace("，", ",").replace("；", ",").replace(";", ",")
+    weeks: set[int] = set()
+    for part in cleaned.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            left, _, right = part.partition("-")
+            try:
+                start, end = int(left), int(right)
+            except ValueError:
+                continue
+            if start > end:
+                start, end = end, start
+            weeks.update(range(start, end + 1))
+        else:
+            try:
+                weeks.add(int(part))
+            except ValueError:
+                continue
+    if odd or even:
+        weeks = {w for w in weeks if (w % 2 == 1) == odd}
+    return weeks
+
+
+def weeks_overlap(weeks_a: str, weeks_b: str) -> bool:
+    """两段周次是否有交集；任一方无法解析时按冲突处理。"""
+    first, second = week_numbers(weeks_a), week_numbers(weeks_b)
+    if not first or not second:
+        return True
+    return bool(first & second)
+
+
 CAMPUS_SONGJIANG = "松江"
 CAMPUS_YANAN = "延安路"
 
@@ -316,7 +357,8 @@ def parse_course_classes(data) -> list:
             for row in inner.find_all("tr"):
                 cols = [c.get_text(strip=True) for c in row.find_all("td")]
                 if len(cols) >= 3:
-                    slots.append({"weeks": cols[0], "time": cols[1], "room": cols[2]})
+                    slots.append({"weeks": cols[0], "time": cols[1], "room": cols[2],
+                                  "periods": parse_class_time(cols[1])})
         classes.append({
             "code": texts[0] if len(texts) > 0 else "",
             "name": texts[1] if len(texts) > 1 else "",

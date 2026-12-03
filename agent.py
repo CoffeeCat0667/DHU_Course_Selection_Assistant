@@ -716,6 +716,9 @@ def occupied_from_selected(courses: list[dict]) -> set:
 # 自检：python agent.py
 # ---------------------------------------------------------------------------
 def _selfcheck() -> None:
+    assert parser.week_numbers("第1-16周") == set(range(1, 17))
+    assert not parser.weeks_overlap("第1-8周", "第9-16周")
+    assert parser.weeks_overlap("第1-8周", "第8-16周")
     assert _loads('```json\n{"a": 1}\n```') == {"a": 1}
     assert _mentioned("马克思主义基本原理", "马克思，凑到30学分")
     assert not _mentioned("马克思主义基本原理", "选大约30学分的课程，不要选早八")
