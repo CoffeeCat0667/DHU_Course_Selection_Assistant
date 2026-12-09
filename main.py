@@ -1,6 +1,6 @@
 """DHU 抢课助手 —— 单一入口 Qt 应用
 
-Ver3.4.1：
+Ver3.4.2：
   * 三标签：配置 / 选课 / 抢课
   * 配置页：账号信息 + 代理设置 + LLM 配置 + 可选 Server酱通知
   * 选课页：已选课程、课程表、应读未读课程，以及「选课 Agent」
@@ -27,7 +27,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QStandardPaths, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QPalette, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -1440,17 +1441,25 @@ class TimetableDialog(QDialog):
         root.setContentsMargins(16, 16, 16, 14)
         root.setSpacing(10)
 
+        sheet = QWidget(self)
+        sheet.setObjectName("timetableSheet")
+        sheet.setStyleSheet("QWidget#timetableSheet { background: #ffffff; }")
+        sheet_layout = QVBoxLayout(sheet)
+        sheet_layout.setContentsMargins(12, 12, 12, 8)
+        sheet_layout.setSpacing(8)
+        self._sheet = sheet
+
         title_text = (f"共 {len(courses)} 门课（已录取 {len(accepted)} 门"
                       f" + 已选未录取 {len(pending)} 门）｜学分 {accepted_credit:g}")
         if pending:
             title_text += f" + {pending_credit:g}"
         title = QLabel(title_text)
         _big(title, 1.0)
-        root.addWidget(title)
+        sheet_layout.addWidget(title)
 
         entries = [(course, CELL_COLORS[i % len(CELL_COLORS)])
                    for i, course in enumerate(courses)]
-        root.addWidget(make_timetable_table(
+        sheet_layout.addWidget(make_timetable_table(
             entries, campus, pending_cells=pending_cells_for(courses)), 1)
 
         no_time = [c["name"] for c in courses if not c.get("slots")]
@@ -1461,10 +1470,17 @@ class TimetableDialog(QDialog):
                  if p.is_cross_campus(p.course_campuses(c), campus)]
         if cross:
             note += "　｜　⚠ 跨校区课程（谨慎选择）：" + "、".join(cross)
-        root.addWidget(_hint(note))
+        sheet_layout.addWidget(_hint(note))
+        root.addWidget(sheet, 1)
 
         bar = QHBoxLayout()
         bar.addStretch(1)
+        save_btn = QPushButton("保存为图片")
+        save_btn.setMinimumHeight(34)
+        save_btn.setMinimumWidth(130)
+        save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_btn.clicked.connect(self._save_image_dialog)
+        bar.addWidget(save_btn)
         close_btn = QPushButton("关闭")
         close_btn.setMinimumHeight(34)
         close_btn.setMinimumWidth(110)
@@ -1474,6 +1490,61 @@ class TimetableDialog(QDialog):
         root.addLayout(bar)
 
         self.resize(1280, 880)
+
+    def _save_image_dialog(self) -> None:
+        folder = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.PicturesLocation) or os.getcwd()
+        default = os.path.join(
+            folder, f"课程表_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
+        path, _selected_filter = QFileDialog.getSaveFileName(
+            self, "保存课程表为图片", default, "PNG 图片 (*.png)")
+        if not path:
+            return
+        if not path.lower().endswith(".png"):
+            path += ".png"
+        self._save_image(path)
+
+    def _save_image(self, path: str) -> bool:
+        table = self._sheet.findChild(QTableWidget, "timetable")
+        saved = None
+        saved_sheet_size = self._sheet.size()
+        try:
+            if table is not None:
+                saved = (table.minimumSize(), table.maximumSize(), table.size(),
+                         table.verticalScrollBarPolicy(),
+                         table.horizontalScrollBarPolicy())
+                table.setVerticalScrollBarPolicy(
+                    Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+                table.setHorizontalScrollBarPolicy(
+                    Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+                width = sum(table.columnWidth(c)
+                            for c in range(table.columnCount()))
+                height = (table.horizontalHeader().height()
+                          + sum(table.rowHeight(r)
+                                for r in range(table.rowCount()))
+                          + 2 * table.frameWidth() + 4)
+                table.setFixedSize(width + 4, height)
+                self._sheet.adjustSize()
+                self._sheet.layout().activate()
+            pixmap = self._sheet.grab()
+            if pixmap.isNull() or not pixmap.save(path, "PNG"):
+                raise RuntimeError("图片写入失败")
+        except Exception as exc:
+            QMessageBox.critical(
+                self, "保存失败",
+                f"无法保存课程表图片：{type(exc).__name__}: {exc}")
+            return False
+        finally:
+            if saved is not None and table is not None:
+                table.setMinimumSize(saved[0])
+                table.setMaximumSize(saved[1])
+                table.resize(saved[2])
+                table.setVerticalScrollBarPolicy(saved[3])
+                table.setHorizontalScrollBarPolicy(saved[4])
+                self._sheet.resize(saved_sheet_size)
+                self._sheet.layout().activate()
+        QMessageBox.information(self, "已保存", f"课程表图片已保存到：\n{path}")
+        return True
 
 
 class PreviewTimetablePanel(QWidget):
@@ -1973,6 +2044,7 @@ class PendingCoursesDialog(QDialog):
         self._grab_adder = grab_adder
         self._selected_codes = {str(x) for x in (selected_codes or [])}
         self._selected = selected or {}
+        self.selection_changed = False
         self._previous_codes = {str(x) for x in (pending.get("previous_codes") or [])}
         self._fetcher = fetcher
         self._submitter = submitter
@@ -2252,9 +2324,13 @@ class PendingCoursesDialog(QDialog):
             finally:
                 QApplication.restoreOverrideCursor()
             self._on_offer_ready(code, "closed" if not classes else "offered", classes)
-        CourseClassesDialog(self, course, classes, self._semester_label,
-                            self._submitter, grab_adder=self._grab_adder,
-                            selected=self._selected, campus=self._campus).exec()
+        dlg = CourseClassesDialog(self, course, classes, self._semester_label,
+                                  self._submitter, grab_adder=self._grab_adder,
+                                  selected=self._selected, campus=self._campus)
+        dlg.exec()
+        if dlg.selection_changed:
+            self.selection_changed = True
+            self.accept()
 
 
 class GrabModeDialog(QDialog):
@@ -2312,6 +2388,7 @@ class CourseClassesDialog(QDialog):
         self._selected = selected or {}
         self._campus = campus
         self._preview = None
+        self.selection_changed = False
         self._row_classes: dict = {}
         self.setWindowTitle("本学期开课情况")
         self.setModal(True)
@@ -2492,9 +2569,12 @@ class CourseClassesDialog(QDialog):
             QApplication.restoreOverrideCursor()
 
         if isinstance(result, dict) and result.get("success"):
+            self.selection_changed = True
             QMessageBox.information(
                 self, "选课成功",
-                f"{name}（{code}）\n教学班 {class_no} 选课成功。")
+                f"{name}（{code}）\n教学班 {class_no} 选课成功。\n\n"
+                "已自动刷新已选课程。")
+            self.accept()
             return
 
         reason = "未知原因（服务端未返回说明）"
@@ -3206,14 +3286,17 @@ class MainWindow(QMainWindow):
             return
         selected = snap.get("selected") or {}
         codes = {str(c.get("code")) for c in (selected.get("courses") or [])}
-        PendingCoursesDialog(self, pending, codes,
-                             fetcher=self._fetch_course_classes,
-                             submitter=self._submit_class,
-                             offer_cache=self._offer_cache,
-                             offer_lock=self._offer_lock,
-                             campus=self.config_page.campus_value(),
-                             grab_adder=self._add_grab_task,
-                             selected=selected).exec()
+        dlg = PendingCoursesDialog(self, pending, codes,
+                                   fetcher=self._fetch_course_classes,
+                                   submitter=self._submit_class,
+                                   offer_cache=self._offer_cache,
+                                   offer_lock=self._offer_lock,
+                                   campus=self.config_page.campus_value(),
+                                   grab_adder=self._add_grab_task,
+                                   selected=selected)
+        dlg.exec()
+        if dlg.selection_changed:
+            QTimer.singleShot(0, self._refresh_courses)
 
     def _clear_offer_cache(self) -> None:
         with self._offer_lock:

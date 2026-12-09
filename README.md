@@ -5,7 +5,7 @@
 [![Issues](https://img.shields.io/github/issues/CoffeeCat0667/DHU_Course_Selection_Assistant?style=flat-square&label=Issues)](https://github.com/CoffeeCat0667/DHU_Course_Selection_Assistant/issues)
 [![Repo Size](https://img.shields.io/github/repo-size/CoffeeCat0667/DHU_Course_Selection_Assistant?style=flat-square&label=Size)](https://github.com/CoffeeCat0667/DHU_Course_Selection_Assistant)
 
-[![Version](https://img.shields.io/badge/Version-3.4.1-blue?style=flat-square)](https://github.com/CoffeeCat0667/DHU_Course_Selection_Assistant)
+[![Version](https://img.shields.io/badge/Version-3.4.2-blue?style=flat-square)](https://github.com/CoffeeCat0667/DHU_Course_Selection_Assistant)
 [![Python](https://img.shields.io/badge/Python-3.14-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?style=flat-square&logo=windows&logoColor=white)](https://www.microsoft.com/windows)
 [![PySide6](https://img.shields.io/badge/GUI-PySide6%206-41CD52?style=flat-square&logo=qt&logoColor=white)](https://doc.qt.io/qtforpython/)
@@ -13,7 +13,7 @@
 
 东华大学（DHU）选课系统的 Windows 桌面辅助工具。
 
-当前版本 **Ver3.4.1** —— 单进程 PySide6 桌面应用，不需要 Web 面板，也不需要 Tkinter 配置器。
+当前版本 **Ver3.4.2** —— 单进程 PySide6 桌面应用，不需要 Web 面板，也不需要 Tkinter 配置器。
 
 ---
 
@@ -180,6 +180,12 @@ config.json     本地配置文件
 ---
 
 ## 更新日志
+
+### Ver3.4.2
+
+- 「应读未读课程」中选课成功后，自动关闭窗口并刷新已选课程、应读未读与课程表
+- 「查看课程表」新增「保存为图片」：保存完整 13 节 × 7 天课程表（标题 + 网格 + 说明），不是窗口可视区域
+- 修复保存图片只截到滚动窗口可视部分的问题
 
 ### Ver3.4.1
 
