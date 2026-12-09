@@ -5,7 +5,7 @@
 [![Issues](https://img.shields.io/github/issues/CoffeeCat0667/DHU_Course_Selection_Assistant?style=flat-square&label=Issues)](https://github.com/CoffeeCat0667/DHU_Course_Selection_Assistant/issues)
 [![Repo Size](https://img.shields.io/github/repo-size/CoffeeCat0667/DHU_Course_Selection_Assistant?style=flat-square&label=Size)](https://github.com/CoffeeCat0667/DHU_Course_Selection_Assistant)
 
-[![Version](https://img.shields.io/badge/Version-3.4.0-blue?style=flat-square)](https://github.com/CoffeeCat0667/DHU_Course_Selection_Assistant)
+[![Version](https://img.shields.io/badge/Version-3.4.1-blue?style=flat-square)](https://github.com/CoffeeCat0667/DHU_Course_Selection_Assistant)
 [![Python](https://img.shields.io/badge/Python-3.14-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?style=flat-square&logo=windows&logoColor=white)](https://www.microsoft.com/windows)
 [![PySide6](https://img.shields.io/badge/GUI-PySide6%206-41CD52?style=flat-square&logo=qt&logoColor=white)](https://doc.qt.io/qtforpython/)
@@ -13,7 +13,7 @@
 
 东华大学（DHU）选课系统的 Windows 桌面辅助工具。
 
-当前版本 **Ver3.4.0** —— 单进程 PySide6 桌面应用，不需要 Web 面板，也不需要 Tkinter 配置器。
+当前版本 **Ver3.4.1** —— 单进程 PySide6 桌面应用，不需要 Web 面板，也不需要 Tkinter 配置器。
 
 ---
 
@@ -180,6 +180,14 @@ config.json     本地配置文件
 ---
 
 ## 更新日志
+
+### Ver3.4.1
+
+- 同时解析「已录取」和「已选未录取」课程：两门课都显示在已选列表、当前课程表、预览课程表和方案预览中
+- 「已选未录取」课程格子用**绿色边框**标记；与冲突红框、预览蓝框同时命中时：红框优先，未录取+预览同格显示外绿内蓝
+- 已选课程列表新增「状态」列（已录取 / 已选未录取），未录取行文字绿色
+- 学分显示拆分为「已录取 3 + 已选未录取 5」
+- Agent 把已选未录取课程视为已选：占用时间格、避免重复推荐
 
 ### Ver3.4.0
 

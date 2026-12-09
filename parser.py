@@ -241,52 +241,97 @@ def is_cross_campus(camps: set, home: str) -> bool:
     return bool(home and camps and home not in camps)
 
 
+def _selected_course_item(c: dict, accepted: bool) -> dict:
+    """把 initSelCourses 的单门课整理成界面结构。"""
+    try:
+        credit = float(c.get("credit") or 0)
+    except (TypeError, ValueError):
+        credit = 0.0
+    slots: list = []
+    for n in (1, 2, 3, 4):
+        weeks = c.get("useWeek" + str(n)) or ""
+        time_text = c.get("classTime" + str(n)) or ""
+        room = c.get("classRoom" + str(n)) or ""
+        if not (weeks or time_text or room):
+            continue
+        slots.append({
+            "weeks": format_weeks(weeks),
+            "time": str(time_text),
+            "room": str(room),
+            "periods": parse_class_time(time_text),
+        })
+    return {
+        "code": str(c.get("courseCode", "")),
+        "name": str(c.get("courseName", "")),
+        "credit": credit,
+        "category": c.get("catetory") or "",
+        "class_no": c.get("classNo", ""),
+        "teacher": c.get("teachName", ""),
+        "conflict": bool(c.get("conflict")),
+        "slots": slots,
+        "accepted": accepted,
+        "status": "已录取" if accepted else "已选未录取",
+    }
+
+
+def _selected_course_key(c: dict) -> tuple:
+    """去重用：课程代码 + 班号 + 各段上课时间/周次。"""
+    parts = [str(c.get("courseCode", "")), str(c.get("classNo", ""))]
+    for n in (1, 2, 3, 4):
+        parts.append(str(c.get("classTime" + str(n)) or ""))
+        parts.append(str(c.get("useWeek" + str(n)) or ""))
+    return tuple(parts)
+
+
 def parse_selected_courses(data: dict, semester: str = "") -> dict:
     """把 initSelCourses 的返回整理成界面用的结构。
 
+    同时解析两份数据：
+      enrollCourses   已录取课程
+      selectedCourses 已选课程；isEnroll == "否" 的为「已选未录取」
+
     返回：{semester, courses:[{code,name,credit,category,class_no,teacher,
-           conflict,slots:[{weeks,time,room,periods}]}], total_credit,
-           report_credit, pending_credit}
+           conflict,slots,accepted,status}], accepted_credit,
+           pending_total_credit, total_credit, report_credit, pending_credit}
     """
     courses: list = []
-    total = 0.0
+    accepted_keys: set = set()
+    accepted_credit = 0.0
+    pending_courses: list = []
+
     for c in (data or {}).get("enrollCourses") or []:
-        try:
-            credit = float(c.get("credit") or 0)
-        except (TypeError, ValueError):
-            credit = 0.0
-        slots: list = []
-        for n in (1, 2, 3, 4):
-            weeks = c.get("useWeek" + str(n)) or ""
-            time_text = c.get("classTime" + str(n)) or ""
-            room = c.get("classRoom" + str(n)) or ""
-            if not (weeks or time_text or room):
-                continue
-            slots.append({
-                "weeks": format_weeks(weeks),
-                "time": str(time_text),
-                "room": str(room),
-                "periods": parse_class_time(time_text),
-            })
-        courses.append({
-            "code": str(c.get("courseCode", "")),
-            "name": str(c.get("courseName", "")),
-            "credit": credit,
-            "category": c.get("catetory") or "",
-            "class_no": c.get("classNo", ""),
-            "teacher": c.get("teachName", ""),
-            "conflict": bool(c.get("conflict")),
-            "slots": slots,
-        })
-        total += credit
+        item = _selected_course_item(c, True)
+        courses.append(item)
+        accepted_keys.add(_selected_course_key(c))
+        accepted_credit += item["credit"]
+
+    for c in (data or {}).get("selectedCourses") or []:
+        key = _selected_course_key(c)
+        is_enroll = str(c.get("isEnroll") or "").strip()
+        accepted = is_enroll == "是" and key not in accepted_keys
+        if key in accepted_keys:
+            continue
+        item = _selected_course_item(c, accepted)
+        if accepted:
+            courses.append(item)
+            accepted_keys.add(key)
+            accepted_credit += item["credit"]
+        else:
+            pending_courses.append(item)
+
+    courses.extend(pending_courses)
+    pending_total = round(sum(c["credit"] for c in pending_courses), 2)
+    total = round(accepted_credit + pending_total, 2)
 
     credits = (data or {}).get("credits") or []
-    report = credits[0] if len(credits) > 0 else round(total, 2)
-    pending = credits[1] if len(credits) > 1 else 0.0
+    report = credits[0] if len(credits) > 0 else round(accepted_credit, 2)
+    pending = credits[1] if len(credits) > 1 else pending_total
     return {
         "semester": semester,
         "courses": courses,
-        "total_credit": round(total, 2),
+        "accepted_credit": round(accepted_credit, 2),
+        "pending_total_credit": pending_total,
+        "total_credit": total,
         "report_credit": report,
         "pending_credit": pending,
     }

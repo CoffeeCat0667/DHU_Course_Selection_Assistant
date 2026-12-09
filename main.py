@@ -1,6 +1,6 @@
 """DHU 抢课助手 —— 单一入口 Qt 应用
 
-Ver3.4.0：
+Ver3.4.1：
   * 三标签：配置 / 选课 / 抢课
   * 配置页：账号信息 + 代理设置 + LLM 配置 + 可选 Server酱通知
   * 选课页：已选课程、课程表、应读未读课程，以及「选课 Agent」
@@ -118,6 +118,7 @@ COURSE_COLUMNS = [
     ("class_no", "组班", 70),
     ("teacher", "任课教师", 120),
     ("campus", "校区", 90),
+    ("status", "状态", 100),
 ]
 
 # 节次 → 时间（松江校区和延安路校区）
@@ -1216,7 +1217,13 @@ class CoursePage(QWidget):
         self.semester_label.setText(
             f"选课学期：{rec.get('semester_label') or semester_label(semester)}"
             f"　｜　获取时间：{rec.get('fetched_at', '—')}")
-        self.total_label.setText(f"当前已选课程总学分：{rec.get('report_credit', rec.get('total_credit', 0))}")
+        accepted_credit = rec.get(
+            "accepted_credit", rec.get("report_credit", 0))
+        pending_credit = rec.get("pending_total_credit", 0)
+        total_text = f"当前已选课程总学分：已录取 {float(accepted_credit):g}"
+        if pending_credit:
+            total_text += f" + 已选未录取 {float(pending_credit):g}"
+        self.total_label.setText(total_text)
 
         courses = rec.get("courses") or []
         self.table.setRowCount(len(courses))
@@ -1230,16 +1237,25 @@ class CoursePage(QWidget):
             cells = [c.get("code", ""), ("⚠ " if cross else "") + str(c.get("name", "")),
                      f"{float(c.get('credit', 0)):g}", c.get("category", ""),
                      c.get("class_no", ""), c.get("teacher", ""),
-                     ("⚠ " if cross else "") + campus_text]
+                     ("⚠ " if cross else "") + campus_text,
+                     c.get("status") or ("已录取" if c.get("accepted", True)
+                                         else "已选未录取")]
+            pending = not c.get("accepted", True)
             for col, val in enumerate(cells):
                 item = QTableWidgetItem(str(val))
                 item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                 if cross:
                     item.setBackground(QColor("#fff4e5"))
                     item.setToolTip("跨校区课程，谨慎选择")
+                if pending:
+                    item.setForeground(QColor("#0f7b0f"))
+                    if col == len(cells) - 1:
+                        item.setToolTip("已选但未录取，课程表中用绿框标记")
                 self.table.setItem(r, col, item)
         conflicts = [c["name"] for c in courses if c.get("conflict")]
-        note = f"共 {len(courses)} 门课程。"
+        accepted_count = sum(1 for c in courses if c.get("accepted", True))
+        pending_count = len(courses) - accepted_count
+        note = f"共 {len(courses)} 门课程（已录取 {accepted_count} + 已选未录取 {pending_count}）。"
         if conflicts:
             note += "　⚠ 时间冲突：" + "、".join(conflicts)
         if cross_names:
@@ -1253,39 +1269,68 @@ class CoursePage(QWidget):
 # 课程表网格：13 节 × 7 天（当前课程表 / 方案预览共用）
 # =============================================================================
 class _TimetableBorderDelegate(QStyledItemDelegate):
-    """给预览格画蓝框、冲突格画红框，不改变原有背景和文字。"""
+    """给预览格画蓝框、冲突格画红框、未录取课程画绿框，不改变背景和文字。"""
 
-    def __init__(self, conflict_cells=None, preview_cells=None, parent=None) -> None:
+    def __init__(self, conflict_cells=None, preview_cells=None,
+                 pending_cells=None, parent=None) -> None:
         super().__init__(parent)
         self._conflict = set(conflict_cells or [])
         self._preview = set(preview_cells or [])
+        self._pending = set(pending_cells or [])
 
     def paint(self, painter, option, index) -> None:
         super().paint(painter, option, index)
         cell = (index.row(), index.column())
-        if cell in self._conflict:
-            color, width = "#d92d20", 2
-        elif cell in self._preview:
-            color, width = "#1d4ed8", 2
-        else:
+        conflict = cell in self._conflict
+        preview = cell in self._preview
+        pending = cell in self._pending
+        if not (conflict or preview or pending):
             return
         painter.save()
+        if conflict:
+            self._draw(painter, option.rect, "#d92d20", 2)
+        elif pending and preview:
+            # 既是已选未录取、又是当前单击预览：外绿内蓝
+            self._draw(painter, option.rect, "#0f7b0f", 3)
+            self._draw(painter, option.rect.adjusted(2, 2, -2, -2),
+                       "#1d4ed8", 1)
+        elif pending:
+            self._draw(painter, option.rect, "#0f7b0f", 2)
+        else:
+            self._draw(painter, option.rect, "#1d4ed8", 2)
+        painter.restore()
+
+    @staticmethod
+    def _draw(painter, rect, color: str, width: int) -> None:
         pen = QPen(QColor(color))
         pen.setWidth(width)
         painter.setPen(pen)
-        painter.drawRect(option.rect.adjusted(1, 1, -2, -2))
-        painter.restore()
+        painter.drawRect(rect.adjusted(1, 1, -2, -2))
+
+
+def pending_cells_for(courses: list) -> set:
+    """未录取课程占用的 (row, col) 集合，用于画绿框。"""
+    cells: set = set()
+    for course in courses or []:
+        if course.get("accepted", True):
+            continue
+        for slot in course.get("slots") or []:
+            for day, period in slot.get("periods") or []:
+                cells.add((period - 1, day + 1))
+    return cells
 
 
 def make_timetable_table(entries: list, home: str = "",
                          conflict_cells=None, preview_cells=None,
+                         pending_cells=None,
                          column_width: int = 152,
                          stretch_columns: bool = False,
                          compact: bool = False) -> QTableWidget:
     """entries: [(course, color)]；course = {code, name, teacher, slots:[{weeks,room,periods}]}
 
     home 为当前校区；跨校区课程会在格子里标出对方校区。
-    conflict_cells / preview_cells: 需要画红框 / 蓝框的 (row, col) 集合。
+    conflict_cells / preview_cells / pending_cells: 需要画红框 / 蓝框 / 绿框的
+    (row, col) 集合。
     """
     grid: dict = {}
     for course, color in entries:
@@ -1369,9 +1414,10 @@ def make_timetable_table(entries: list, home: str = "",
         table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         table.verticalHeader().setMinimumSectionSize(34)
 
-    if conflict_cells or preview_cells:
+    if conflict_cells or preview_cells or pending_cells:
         table.setItemDelegate(
-            _TimetableBorderDelegate(conflict_cells, preview_cells, table))
+            _TimetableBorderDelegate(conflict_cells, preview_cells,
+                                     pending_cells, table))
     return table
 
 
@@ -1383,19 +1429,29 @@ class TimetableDialog(QDialog):
         self.setModal(True)
         selected = selected or {}
         courses = selected.get("courses") or []
+        accepted = [c for c in courses if c.get("accepted", True)]
+        pending = [c for c in courses if not c.get("accepted", True)]
+        accepted_credit = selected.get(
+            "accepted_credit", sum(float(c.get("credit", 0)) for c in accepted))
+        pending_credit = selected.get(
+            "pending_total_credit", sum(float(c.get("credit", 0)) for c in pending))
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 14)
         root.setSpacing(10)
 
-        title = QLabel(f"共 {len(courses)} 门课　｜　总学分 "
-                       f"{selected.get('report_credit', selected.get('total_credit', 0))}")
+        title_text = (f"共 {len(courses)} 门课（已录取 {len(accepted)} 门"
+                      f" + 已选未录取 {len(pending)} 门）｜学分 {accepted_credit:g}")
+        if pending:
+            title_text += f" + {pending_credit:g}"
+        title = QLabel(title_text)
         _big(title, 1.0)
         root.addWidget(title)
 
         entries = [(course, CELL_COLORS[i % len(CELL_COLORS)])
                    for i, course in enumerate(courses)]
-        root.addWidget(make_timetable_table(entries, campus), 1)
+        root.addWidget(make_timetable_table(
+            entries, campus, pending_cells=pending_cells_for(courses)), 1)
 
         no_time = [c["name"] for c in courses if not c.get("slots")]
         note = "实习/实践类课程没有固定上课时间，不显示在表中。"
@@ -1435,7 +1491,12 @@ class PreviewTimetablePanel(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(8)
 
-        self._title = QLabel(f"当前已选 {len(self._selected)} 门")
+        accepted = sum(1 for c in self._selected if c.get("accepted", True))
+        pending = len(self._selected) - accepted
+        title_text = f"当前已选 {len(self._selected)} 门"
+        if pending:
+            title_text += f"（已录取 {accepted} / 已选未录取 {pending}）"
+        self._title = QLabel(title_text)
         _big(self._title, 0.95)
         root.addWidget(self._title)
 
@@ -1467,6 +1528,7 @@ class PreviewTimetablePanel(QWidget):
 
         entries = [(item, CELL_COLORS[i % len(CELL_COLORS)])
                    for i, item in enumerate(self._selected)]
+        pending_cells = pending_cells_for(self._selected)
         conflict_cells: set = set()
         preview_cells: set = set()
         conflict_lines: list = []
@@ -1501,9 +1563,13 @@ class PreviewTimetablePanel(QWidget):
                             seen_conflicts.add(key)
                             conflict_lines.append(
                                 self._conflict_line(chosen, other, day, period))
+            accepted = sum(1 for c in self._selected if c.get("accepted", True))
+            pending = len(self._selected) - accepted
+            suffix = (f"（已录取 {accepted} / 已选未录取 {pending}）"
+                      if pending else "")
             self._title.setText(
                 f"预览：{preview['name']}（{preview['code']}）　｜　"
-                f"当前已选 {len(self._selected)} 门")
+                f"当前已选 {len(self._selected)} 门{suffix}")
             bits = [f"教学班 {cls.get('class_no', '')}",
                     f"教师 {cls.get('teacher') or '—'}"]
             if p.class_is_full(cls):
@@ -1523,12 +1589,17 @@ class PreviewTimetablePanel(QWidget):
                 self._conflicts.setText("无时间冲突")
                 self._conflicts.show()
         else:
-            self._title.setText(f"当前已选 {len(self._selected)} 门")
-            self._info.setText("单击左侧「本学期开课情况」中的教学班即可预览")
+            accepted = sum(1 for c in self._selected if c.get("accepted", True))
+            pending = len(self._selected) - accepted
+            suffix = (f"（已录取 {accepted} / 已选未录取 {pending}）"
+                      if pending else "")
+            self._title.setText(f"当前已选 {len(self._selected)} 门{suffix}")
+            self._info.setText("选中左侧「本学期开课情况」中的教学班即可预览")
             self._conflicts.hide()
 
         table = make_timetable_table(entries, self._campus,
                                      conflict_cells, preview_cells,
+                                     pending_cells,
                                      column_width=104, stretch_columns=True,
                                      compact=True)
         self._table_box.addWidget(table, 1)
@@ -1616,7 +1687,8 @@ class PlanTimetableDialog(QDialog):
              CELL_COLORS[i % len(CELL_COLORS)])
             for i, item in enumerate(planned)
         ]
-        root.addWidget(make_timetable_table(entries, campus), 1)
+        root.addWidget(make_timetable_table(
+            entries, campus, pending_cells=pending_cells_for(selected)), 1)
 
         notes = []
         cross = [c.get("name", "") for c in planned
